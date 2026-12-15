@@ -1,0 +1,538 @@
+// vk.kc -- the Vulkan backend (Linux: libvulkan.so.1, Windows: vulkan-1.dll, macOS: a Vulkan loader + MoltenVK).
+//
+// Vulkan is driven entirely through function addresses obtained at run time; every structure is built byte by byte at its
+// documented offset (no C headers).  Buffers live in device-local memory with a staging buffer on discrete GPUs, and in shared
+// host-visible memory on integrated GPUs and software devices.  Launches are recorded into one command buffer that is submitted
+// by kg_sync / a read / a write, with a memory barrier between consecutive commands.
+// Author: Divyanshu Sinha (MIT License)
+import "types.kc";
+import "sys.kc";
+import "emit_spirv.kc";
+
+var vk_lib: int; var vk_tried: int; var vk_inst: int; var vk_gipa: int;
+var vk_EnumPD: int; var vk_GetPDProps: int; var vk_GetPDQueueProps: int; var vk_GetPDMemProps: int;
+var vk_CreateDevice: int; var vk_DestroyDevice: int; var vk_GetDeviceQueue: int;
+var vk_CreateBuffer: int; var vk_DestroyBuffer: int; var vk_GetBufMemReq: int; var vk_AllocMem: int; var vk_FreeMem: int; var vk_BindBufMem: int;
+var vk_MapMem: int; var vk_CreateShaderModule: int; var vk_DestroyShaderModule: int;
+var vk_CreateDSL: int; var vk_DestroyDSL: int; var vk_CreatePipeLayout: int; var vk_DestroyPipeLayout: int;
+var vk_CreateComputePipelines: int; var vk_DestroyPipeline: int;
+var vk_CreateDescPool: int; var vk_DestroyDescPool: int; var vk_ResetDescPool: int; var vk_AllocDescSets: int; var vk_UpdateDescSets: int;
+var vk_CreateCmdPool: int; var vk_DestroyCmdPool: int; var vk_AllocCmdBufs: int; var vk_BeginCB: int; var vk_EndCB: int; var vk_ResetCB: int;
+var vk_CmdBindPipeline: int; var vk_CmdBindDescSets: int; var vk_CmdPushConstants: int; var vk_CmdDispatch: int;
+var vk_CmdPipelineBarrier: int; var vk_CmdCopyBuffer: int; var vk_CmdFillBuffer: int;
+var vk_CreateFence: int; var vk_DestroyFence: int; var vk_WaitFences: int; var vk_ResetFences: int; var vk_QueueSubmit: int; var vk_DeviceWaitIdle: int;
+var vk_EnumInstExt: int; var vk_EnumDevExt: int;
+
+struct VkC {
+    dev: int, queue: int, pool: int, cb: int, fence: int, family: int,
+    mt_host: int, mt_dev: int, unified: int,
+    recording: int, ndisp: int, dpool: int,
+    st_buf: int, st_mem: int, st_ptr: *u8, st_size: int
+}
+
+fn vk_fn(name: *u8) -> int { return callp(vk_gipa, vk_inst, name); }
+
+fn vk_load() -> bool {
+    if (vk_tried != 0) { return vk_inst != 0; }
+    vk_tried = 1;
+#ifdef __WINDOWS__
+    vk_lib = kg_dl_open("vulkan-1.dll");
+#else
+#ifdef __MACOS__
+    vk_lib = kg_dl_open("libvulkan.1.dylib|/usr/local/lib/libvulkan.1.dylib|/opt/homebrew/lib/libvulkan.1.dylib|libMoltenVK.dylib|/usr/local/lib/libMoltenVK.dylib");
+#else
+    vk_lib = kg_dl_open("libvulkan.so.1|libvulkan.so");
+#endif
+#endif
+    if (vk_lib == 0) { return false; }
+    vk_gipa = kg_dl_sym(vk_lib, "vkGetInstanceProcAddr");
+    if (vk_gipa == 0) { return false; }
+    let create = callp(vk_gipa, 0, "vkCreateInstance");
+    let enum_ext = callp(vk_gipa, 0, "vkEnumerateInstanceExtensionProperties");
+    if (create == 0) { return false; }
+    // optional portability enumeration (MoltenVK and other layered implementations)
+    var have_port = false;
+    let tmp = alloc(4096);
+    if (enum_ext != 0) {
+        kg_w32(tmp, 0, 0);
+        callp(enum_ext, 0, tmp, 0);
+        var n = kg_r32(tmp, 0);
+        if (n > 0 && n < 64) {
+            let props = alloc(n * 260);
+            callp(enum_ext, 0, tmp, props);
+            for (i in 0..n) { if (strcmp(props + i * 260, "VK_KHR_portability_enumeration") == 0) { have_port = true; } }
+            free(props);
+        }
+    }
+    let app = alloc(48);
+    kg_w32(app, 0, 0); kg_wptr(app, 16, "kgpu"); kg_w32(app, 24, 1); kg_wptr(app, 32, "kgpu"); kg_w32(app, 40, 1);
+    kg_w32(app, 44, (1 << 22) | (0 << 12));                        // Vulkan 1.0
+    let ci = alloc(64);
+    let names = alloc(16);
+    kg_w32(ci, 0, 1); kg_wptr(ci, 24, app);
+    if (have_port) { kg_wptr(names, 0, "VK_KHR_portability_enumeration"); kg_w32(ci, 48, 1); kg_wptr(ci, 56, names); kg_w32(ci, 16, 1); }
+    let r = kg_ret32(callp(create, ci, 0, tmp));
+    var ok = r == 0;
+    if (ok) { vk_inst = kg_r64(tmp, 0); }
+    free(app); free(ci); free(names); free(tmp);
+    if (!ok) { return false; }
+    vk_EnumPD = vk_fn("vkEnumeratePhysicalDevices"); vk_GetPDProps = vk_fn("vkGetPhysicalDeviceProperties");
+    vk_GetPDQueueProps = vk_fn("vkGetPhysicalDeviceQueueFamilyProperties"); vk_GetPDMemProps = vk_fn("vkGetPhysicalDeviceMemoryProperties");
+    vk_CreateDevice = vk_fn("vkCreateDevice"); vk_DestroyDevice = vk_fn("vkDestroyDevice"); vk_GetDeviceQueue = vk_fn("vkGetDeviceQueue");
+    vk_CreateBuffer = vk_fn("vkCreateBuffer"); vk_DestroyBuffer = vk_fn("vkDestroyBuffer"); vk_GetBufMemReq = vk_fn("vkGetBufferMemoryRequirements");
+    vk_AllocMem = vk_fn("vkAllocateMemory"); vk_FreeMem = vk_fn("vkFreeMemory"); vk_BindBufMem = vk_fn("vkBindBufferMemory"); vk_MapMem = vk_fn("vkMapMemory");
+    vk_CreateShaderModule = vk_fn("vkCreateShaderModule"); vk_DestroyShaderModule = vk_fn("vkDestroyShaderModule");
+    vk_CreateDSL = vk_fn("vkCreateDescriptorSetLayout"); vk_DestroyDSL = vk_fn("vkDestroyDescriptorSetLayout");
+    vk_CreatePipeLayout = vk_fn("vkCreatePipelineLayout"); vk_DestroyPipeLayout = vk_fn("vkDestroyPipelineLayout");
+    vk_CreateComputePipelines = vk_fn("vkCreateComputePipelines"); vk_DestroyPipeline = vk_fn("vkDestroyPipeline");
+    vk_CreateDescPool = vk_fn("vkCreateDescriptorPool"); vk_DestroyDescPool = vk_fn("vkDestroyDescriptorPool");
+    vk_ResetDescPool = vk_fn("vkResetDescriptorPool"); vk_AllocDescSets = vk_fn("vkAllocateDescriptorSets"); vk_UpdateDescSets = vk_fn("vkUpdateDescriptorSets");
+    vk_CreateCmdPool = vk_fn("vkCreateCommandPool"); vk_DestroyCmdPool = vk_fn("vkDestroyCommandPool"); vk_AllocCmdBufs = vk_fn("vkAllocateCommandBuffers");
+    vk_BeginCB = vk_fn("vkBeginCommandBuffer"); vk_EndCB = vk_fn("vkEndCommandBuffer"); vk_ResetCB = vk_fn("vkResetCommandBuffer");
+    vk_CmdBindPipeline = vk_fn("vkCmdBindPipeline"); vk_CmdBindDescSets = vk_fn("vkCmdBindDescriptorSets"); vk_CmdPushConstants = vk_fn("vkCmdPushConstants");
+    vk_CmdDispatch = vk_fn("vkCmdDispatch"); vk_CmdPipelineBarrier = vk_fn("vkCmdPipelineBarrier"); vk_CmdCopyBuffer = vk_fn("vkCmdCopyBuffer");
+    vk_CmdFillBuffer = vk_fn("vkCmdFillBuffer");
+    vk_CreateFence = vk_fn("vkCreateFence"); vk_DestroyFence = vk_fn("vkDestroyFence"); vk_WaitFences = vk_fn("vkWaitForFences");
+    vk_ResetFences = vk_fn("vkResetFences"); vk_QueueSubmit = vk_fn("vkQueueSubmit"); vk_DeviceWaitIdle = vk_fn("vkDeviceWaitIdle");
+    vk_EnumDevExt = vk_fn("vkEnumerateDeviceExtensionProperties");
+    if (vk_EnumPD == 0 || vk_CreateDevice == 0 || vk_CreateBuffer == 0 || vk_CreateComputePipelines == 0 || vk_QueueSubmit == 0 || vk_CmdDispatch == 0) {
+        vk_inst = 0; return false;
+    }
+    return true;
+}
+
+fn vk_enumerate() -> int {
+    if (!vk_load()) { return 0; }
+    let tmp = alloc(4096);
+    kg_w32(tmp, 0, 0);
+    if (kg_ret32(callp(vk_EnumPD, vk_inst, tmp, 0)) != 0 || kg_r32(tmp, 0) == 0) { free(tmp); return 0; }
+    var n = kg_r32(tmp, 0);
+    if (n > 16) { n = 16; }
+    kg_w32(tmp, 0, n);
+    let pds = alloc(16 * 8);
+    callp(vk_EnumPD, vk_inst, tmp, pds);
+    n = kg_r32(tmp, 0);
+    var added = 0;
+    let props = alloc(1024);
+    let qf = alloc(24 * 32);
+    let mem = alloc(528);
+    for (i in 0..n) {
+        let pd = kg_r64(pds, i * 8);
+        memset(props, 0, 1024);
+        callp(vk_GetPDProps, pd, props);
+        // a queue family that can compute
+        kg_w32(tmp, 0, 32);
+        callp(vk_GetPDQueueProps, pd, tmp, qf);
+        let nq = kg_r32(tmp, 0);
+        var fam = -1;
+        for (q in 0..nq) { if ((kg_r32(qf, q * 24) & 2) != 0 && fam < 0) { fam = q; } }
+        if (fam < 0) { continue; }
+        let d = kg_dev_add(KG_BE_VULKAN);
+        if (d == null) { break; }
+        d->h0 = pd; d->h1 = fam; d->local_index = added;
+        kg_dev_name(d, props + 20);
+        d->vendor = kg_r32(props, 8);
+        let ty = kg_r32(props, 16);
+        d->kind = ty == 1 ? KG_DEV_INTEGRATED : (ty == 2 ? KG_DEV_DISCRETE : (ty == 3 ? KG_DEV_VIRTUAL : (ty == 4 ? KG_DEV_CPU : KG_DEV_OTHER)));
+        d->shared_bytes = kg_r32(props, 296 + 216);
+        for (k in 0..3) { d->max_groups[k] = kg_r32(props, 296 + 220 + 4 * k); d->max_size[k] = kg_r32(props, 296 + 236 + 4 * k); }
+        d->max_invocations = kg_r32(props, 296 + 232);
+        if (d->max_invocations > 1024) { d->max_invocations = 1024; }
+        d->subgroup = 1;
+        callp(vk_GetPDMemProps, pd, mem);
+        let nh = kg_r32(mem, 260);
+        var best = 0;
+        for (h in 0..nh) { if ((kg_r32(mem, 272 + h * 16) & 1) != 0 && kg_r64(mem, 264 + h * 16) > best) { best = kg_r64(mem, 264 + h * 16); } }
+        d->mem_bytes = best;
+        added++;
+    }
+    free(tmp); free(pds); free(props); free(qf); free(mem);
+    return added;
+}
+
+fn vk_find_mem(mem: *u8, want: int, avoid: int) -> int {
+    let nt = kg_r32(mem, 0);
+    for (i in 0..nt) {
+        let f = kg_r32(mem, 4 + i * 8);
+        if ((f & want) == want && (f & avoid) == 0) { return i; }
+    }
+    return -1;
+}
+
+fn vk_open(ctx: *KgCtx) -> int {
+    let c = alloc(sizeof(VkC)) as *VkC;
+    let d = ctx->dev;
+    let tmp = alloc(512);
+    // memory types
+    let mem = alloc(528);
+    callp(vk_GetPDMemProps, d->h0, mem);
+    let unified_t = vk_find_mem(mem, 7, 0);
+    c->mt_host = vk_find_mem(mem, 6, 0);
+    c->mt_dev = vk_find_mem(mem, 1, 0);
+    c->unified = (unified_t >= 0 && d->kind != KG_DEV_DISCRETE) ? 1 : 0;
+    if (c->unified != 0) { c->mt_dev = unified_t; c->mt_host = unified_t; }
+    else if (c->mt_dev < 0 || c->mt_host < 0) { c->unified = 1; c->mt_dev = c->mt_host >= 0 ? c->mt_host : 0; c->mt_host = c->mt_dev; }
+    free(mem);
+    // device with one compute queue (+ portability subset when the implementation asks for it)
+    var port = false;
+    if (vk_EnumDevExt != 0) {
+        kg_w32(tmp, 0, 0);
+        callp(vk_EnumDevExt, d->h0, 0, tmp, 0);
+        let n = kg_r32(tmp, 0);
+        if (n > 0 && n < 512) {
+            let ex = alloc(n * 260);
+            callp(vk_EnumDevExt, d->h0, 0, tmp, ex);
+            for (i in 0..n) { if (strcmp(ex + i * 260, "VK_KHR_portability_subset") == 0) { port = true; } }
+            free(ex);
+        }
+    }
+    let prio = alloc(8);
+    kg_w32(prio, 0, kg_f32bits(1.0));
+    let qci = alloc(40);
+    kg_w32(qci, 0, 2); kg_w32(qci, 20, d->h1); kg_w32(qci, 24, 1); kg_wptr(qci, 32, prio);
+    let dci = alloc(72);
+    let names = alloc(16);
+    kg_w32(dci, 0, 3); kg_w32(dci, 20, 1); kg_wptr(dci, 24, qci);
+    if (port) { kg_wptr(names, 0, "VK_KHR_portability_subset"); kg_w32(dci, 48, 1); kg_wptr(dci, 56, names); }
+    let r = kg_ret32(callp(vk_CreateDevice, d->h0, dci, 0, tmp));
+    free(prio); free(qci); free(dci); free(names);
+    if (r != 0) { kg_set_error("vulkan: vkCreateDevice failed"); free(tmp); free(c as *u8); return -1; }
+    c->dev = kg_r64(tmp, 0);
+    c->family = d->h1;
+    callp(vk_GetDeviceQueue, c->dev, c->family, 0, tmp);
+    c->queue = kg_r64(tmp, 0);
+    // command pool + buffer + fence
+    let pci = alloc(24);
+    kg_w32(pci, 0, 39); kg_w32(pci, 16, 2); kg_w32(pci, 20, c->family);
+    var ok = kg_ret32(callp(vk_CreateCmdPool, c->dev, pci, 0, tmp)) == 0;
+    free(pci);
+    if (ok) {
+        c->pool = kg_r64(tmp, 0);
+        let ai = alloc(32);
+        kg_w32(ai, 0, 40); kg_w64(ai, 16, c->pool); kg_w32(ai, 24, 0); kg_w32(ai, 28, 1);
+        ok = kg_ret32(callp(vk_AllocCmdBufs, c->dev, ai, tmp)) == 0;
+        free(ai);
+        c->cb = kg_r64(tmp, 0);
+    }
+    if (ok) {
+        let fi = alloc(24);
+        kg_w32(fi, 0, 8);
+        ok = kg_ret32(callp(vk_CreateFence, c->dev, fi, 0, tmp)) == 0;
+        free(fi);
+        c->fence = kg_r64(tmp, 0);
+    }
+    if (ok) {
+        // descriptor pool for the sets of recorded dispatches (reset after every submission)
+        let ps = alloc(8);
+        kg_w32(ps, 0, 7); kg_w32(ps, 4, 4096 * 8);
+        let dpi = alloc(40);
+        kg_w32(dpi, 0, 33); kg_w32(dpi, 20, 4096); kg_w32(dpi, 24, 1); kg_wptr(dpi, 32, ps);
+        ok = kg_ret32(callp(vk_CreateDescPool, c->dev, dpi, 0, tmp)) == 0;
+        free(ps); free(dpi);
+        c->dpool = kg_r64(tmp, 0);
+    }
+    free(tmp);
+    if (!ok) { kg_set_error("vulkan: could not create the command objects"); free(c as *u8); return -1; }
+    ctx->impl = c as int;
+    return 0;
+}
+
+fn vk_barrier(c: *VkC) {
+    let mb = alloc(24);
+    kg_w32(mb, 0, 46); kg_w32(mb, 16, 0x10000); kg_w32(mb, 20, 0x18000);
+    callp(vk_CmdPipelineBarrier, c->cb, 0x10000, 0x10000, 0, 1, mb, 0, 0, 0, 0);
+    free(mb);
+}
+
+fn vk_begin(c: *VkC) -> int {
+    if (c->recording != 0) { return 0; }
+    let bi = alloc(32);
+    kg_w32(bi, 0, 42); kg_w32(bi, 16, 1);                          // ONE_TIME_SUBMIT
+    callp(vk_ResetCB, c->cb, 0);
+    let r = kg_ret32(callp(vk_BeginCB, c->cb, bi));
+    free(bi);
+    if (r != 0) { kg_set_error("vulkan: vkBeginCommandBuffer failed"); return -1; }
+    c->recording = 1; c->ndisp = 0;
+    return 0;
+}
+
+fn vk_flush(ctx: *KgCtx) -> int {
+    let c = ctx->impl as *VkC;
+    if (c->recording == 0) { return 0; }
+    c->recording = 0;
+    if (kg_ret32(callp(vk_EndCB, c->cb)) != 0) { kg_set_error("vulkan: vkEndCommandBuffer failed"); return -1; }
+    let si = alloc(72);
+    let cbp = alloc(8);
+    kg_w64(cbp, 0, c->cb);
+    kg_w32(si, 0, 4); kg_w32(si, 40, 1); kg_wptr(si, 48, cbp);
+    var r = kg_ret32(callp(vk_QueueSubmit, c->queue, 1, si, c->fence));
+    free(si); free(cbp);
+    if (r != 0) { kg_set_error("vulkan: vkQueueSubmit failed (device lost?)"); return -1; }
+    let f = alloc(8);
+    kg_w64(f, 0, c->fence);
+    r = kg_ret32(callp(vk_WaitFences, c->dev, 1, f, 1, -1));
+    callp(vk_ResetFences, c->dev, 1, f);
+    free(f);
+    callp(vk_ResetDescPool, c->dev, c->dpool, 0);
+    if (r != 0) { kg_set_error("vulkan: waiting for the GPU failed"); return -1; }
+    return 0;
+}
+
+fn vk_sync(ctx: *KgCtx) -> int { return vk_flush(ctx); }
+
+fn vk_close(ctx: *KgCtx) {
+    let c = ctx->impl as *VkC;
+    if (c == null) { return; }
+    callp(vk_DeviceWaitIdle, c->dev);
+    if (c->st_buf != 0) { callp(vk_DestroyBuffer, c->dev, c->st_buf, 0); callp(vk_FreeMem, c->dev, c->st_mem, 0); }
+    callp(vk_DestroyDescPool, c->dev, c->dpool, 0);
+    callp(vk_DestroyFence, c->dev, c->fence, 0);
+    callp(vk_DestroyCmdPool, c->dev, c->pool, 0);
+    callp(vk_DestroyDevice, c->dev, 0);
+    free(c as *u8);
+}
+
+/// make a buffer + memory pair; `mt` is the memory type, `map` maps it persistently.  Returns the VkBuffer (and memory in *mem_out).
+fn vk_make_buffer(c: *VkC, bytes: int, mt: int, map: bool, mem_out: *int, ptr_out: **u8) -> int {
+    let tmp = alloc(128);
+    let bci = alloc(56);
+    kg_w32(bci, 0, 12); kg_w64(bci, 24, bytes); kg_w32(bci, 32, 0x23);
+    var r = kg_ret32(callp(vk_CreateBuffer, c->dev, bci, 0, tmp));
+    free(bci);
+    if (r != 0) { free(tmp); return 0; }
+    let buf = kg_r64(tmp, 0);
+    callp(vk_GetBufMemReq, c->dev, buf, tmp + 16);
+    let size = kg_r64(tmp, 16);
+    var bits = kg_r32(tmp, 32);
+    var t = mt;
+    if (((bits >> t) & 1) == 0) {
+        t = -1;
+        for (i in 0..32) { if (((bits >> i) & 1) != 0 && t < 0) { t = i; } }
+    }
+    let ai = alloc(32);
+    kg_w32(ai, 0, 5); kg_w64(ai, 16, size); kg_w32(ai, 24, t);
+    r = kg_ret32(callp(vk_AllocMem, c->dev, ai, 0, tmp));
+    free(ai);
+    if (r != 0) { callp(vk_DestroyBuffer, c->dev, buf, 0); free(tmp); return 0; }
+    let mem = kg_r64(tmp, 0);
+    callp(vk_BindBufMem, c->dev, buf, mem, 0);
+    *mem_out = mem;
+    if (map) {
+        if (kg_ret32(callp(vk_MapMem, c->dev, mem, 0, size, 0, tmp)) != 0) {
+            callp(vk_DestroyBuffer, c->dev, buf, 0); callp(vk_FreeMem, c->dev, mem, 0); free(tmp); return 0;
+        }
+        *ptr_out = kg_r64(tmp, 0) as *u8;
+    }
+    free(tmp);
+    return buf;
+}
+
+fn vk_buf_new(ctx: *KgCtx, b: *KgBuf) -> int {
+    let c = ctx->impl as *VkC;
+    var mem = 0;
+    var ptr: *u8 = null;
+    let buf = vk_make_buffer(c, b->bytes, c->mt_dev, c->unified != 0, &mem, &ptr);
+    if (buf == 0) { kg_set_error("vulkan: could not allocate a buffer (out of memory?)"); return -1; }
+    b->impl = buf; b->impl2 = mem; b->host = ptr;
+    if (c->unified != 0) { memset(ptr, 0, b->bytes); }
+    else {
+        vk_begin(c);
+        callp(vk_CmdFillBuffer, c->cb, buf, 0, b->bytes, 0);
+        vk_barrier(c);
+    }
+    return 0;
+}
+fn vk_buf_free(ctx: *KgCtx, b: *KgBuf) {
+    let c = ctx->impl as *VkC;
+    vk_flush(ctx);                                                  // nothing recorded may still use it
+    callp(vk_DestroyBuffer, c->dev, b->impl, 0);
+    callp(vk_FreeMem, c->dev, b->impl2, 0);
+}
+
+fn vk_staging(c: *VkC, bytes: int) -> int {
+    if (c->st_size >= bytes) { return 0; }
+    if (c->st_buf != 0) { callp(vk_DestroyBuffer, c->dev, c->st_buf, 0); callp(vk_FreeMem, c->dev, c->st_mem, 0); c->st_buf = 0; }
+    var sz = c->st_size == 0 ? 1048576 : c->st_size;
+    while (sz < bytes) { sz = sz * 2; }
+    var mem = 0;
+    var ptr: *u8 = null;
+    let buf = vk_make_buffer(c, sz, c->mt_host, true, &mem, &ptr);
+    if (buf == 0) { kg_set_error("vulkan: could not allocate the staging buffer"); return -1; }
+    c->st_buf = buf; c->st_mem = mem; c->st_ptr = ptr; c->st_size = sz;
+    return 0;
+}
+
+fn vk_copy_cmd(c: *VkC, src: int, dst: int, soff: int, doff: int, n: int) {
+    let rg = alloc(24);
+    kg_w64(rg, 0, soff); kg_w64(rg, 8, doff); kg_w64(rg, 16, n);
+    callp(vk_CmdCopyBuffer, c->cb, src, dst, 1, rg);
+    free(rg);
+}
+
+fn vk_buf_write(ctx: *KgCtx, b: *KgBuf, off: int, src: *u8, n: int) -> int {
+    let c = ctx->impl as *VkC;
+    if (vk_flush(ctx) != 0) { return -1; }
+    if (c->unified != 0) { memcpy(b->host + off, src, n); return 0; }
+    var done = 0;
+    while (done < n) {
+        var part = n - done;
+        if (part > 16777216) { part = 16777216; }
+        if (vk_staging(c, part) != 0) { return -1; }
+        memcpy(c->st_ptr, src + done, part);
+        vk_begin(c);
+        vk_copy_cmd(c, c->st_buf, b->impl, 0, off + done, part);
+        if (vk_flush(ctx) != 0) { return -1; }
+        done = done + part;
+    }
+    return 0;
+}
+fn vk_buf_read(ctx: *KgCtx, b: *KgBuf, off: int, dst: *u8, n: int) -> int {
+    let c = ctx->impl as *VkC;
+    if (vk_flush(ctx) != 0) { return -1; }
+    if (c->unified != 0) { memcpy(dst, b->host + off, n); return 0; }
+    var done = 0;
+    while (done < n) {
+        var part = n - done;
+        if (part > 16777216) { part = 16777216; }
+        if (vk_staging(c, part) != 0) { return -1; }
+        vk_begin(c);
+        vk_copy_cmd(c, b->impl, c->st_buf, off + done, 0, part);
+        if (vk_flush(ctx) != 0) { return -1; }
+        memcpy(dst + done, c->st_ptr, part);
+        done = done + part;
+    }
+    return 0;
+}
+fn vk_buf_copy(ctx: *KgCtx, d: *KgBuf, doff: int, s: *KgBuf, soff: int, n: int) -> int {
+    let c = ctx->impl as *VkC;
+    if (vk_begin(c) != 0) { return -1; }
+    vk_barrier(c);
+    vk_copy_cmd(c, s->impl, d->impl, soff, doff, n);
+    vk_barrier(c);
+    return 0;
+}
+fn vk_buf_zero(ctx: *KgCtx, b: *KgBuf, off: int, n: int) -> int {
+    let c = ctx->impl as *VkC;
+    if ((off & 3) != 0 || (n & 3) != 0) {
+        let z = alloc(n);
+        let r = vk_buf_write(ctx, b, off, z, n);
+        free(z);
+        return r;
+    }
+    if (vk_begin(c) != 0) { return -1; }
+    vk_barrier(c);
+    callp(vk_CmdFillBuffer, c->cb, b->impl, off, n, 0);
+    vk_barrier(c);
+    return 0;
+}
+
+fn vk_kernel_new(ctx: *KgCtx, k: *KgKernel) -> int {
+    let c = ctx->impl as *VkC;
+    let p = k->prog;
+    var nw = 0;
+    let code = kg_emit_spirv(p, &nw);
+    if (code == null) { return -1; }
+    let tmp = alloc(256);
+    // shader module
+    let smi = alloc(40);
+    kg_w32(smi, 0, 16); kg_w64(smi, 24, nw * 4); kg_wptr(smi, 32, code as *u8);
+    var r = kg_ret32(callp(vk_CreateShaderModule, c->dev, smi, 0, tmp));
+    free(smi);
+    if (r != 0) { kg_set_error("vulkan: the driver rejected the shader"); free(tmp); free(code as *u8); return -1; }
+    let module = kg_r64(tmp, 0);
+    free(code as *u8);
+    // descriptor set layout: one storage buffer per binding
+    let nb = p->nbuf;
+    let binds = alloc((nb + 1) * 24);
+    for (i in 0..nb) { kg_w32(binds, i * 24, i); kg_w32(binds, i * 24 + 4, 7); kg_w32(binds, i * 24 + 8, 1); kg_w32(binds, i * 24 + 12, 0x20); }
+    let dci = alloc(32);
+    kg_w32(dci, 0, 32); kg_w32(dci, 20, nb); kg_wptr(dci, 24, binds);
+    r = kg_ret32(callp(vk_CreateDSL, c->dev, dci, 0, tmp));
+    free(binds); free(dci);
+    if (r != 0) { kg_set_error("vulkan: vkCreateDescriptorSetLayout failed"); free(tmp); return -1; }
+    let dsl = kg_r64(tmp, 0);
+    // pipeline layout (+ push constants for the scalar arguments)
+    let sl = alloc(8);
+    kg_w64(sl, 0, dsl);
+    let pcr = alloc(12);
+    kg_w32(pcr, 0, 0x20); kg_w32(pcr, 4, 0); kg_w32(pcr, 8, 4 * p->nsc);
+    let pli = alloc(48);
+    kg_w32(pli, 0, 30); kg_w32(pli, 20, 1); kg_wptr(pli, 24, sl);
+    if (p->nsc > 0) { kg_w32(pli, 32, 1); kg_wptr(pli, 40, pcr); }
+    r = kg_ret32(callp(vk_CreatePipeLayout, c->dev, pli, 0, tmp));
+    free(sl); free(pcr); free(pli);
+    if (r != 0) { kg_set_error("vulkan: vkCreatePipelineLayout failed"); free(tmp); return -1; }
+    let layout = kg_r64(tmp, 0);
+    // the compute pipeline
+    let cpi = alloc(96);
+    kg_w32(cpi, 0, 29);
+    kg_w32(cpi, 24, 18); kg_w32(cpi, 24 + 20, 0x20); kg_w64(cpi, 24 + 24, module); kg_wptr(cpi, 24 + 32, "main");
+    kg_w64(cpi, 72, layout); kg_w32(cpi, 88, -1);
+    r = kg_ret32(callp(vk_CreateComputePipelines, c->dev, 0, 1, cpi, 0, tmp));
+    free(cpi);
+    if (r != 0) { kg_set_error("vulkan: vkCreateComputePipelines failed"); free(tmp); return -1; }
+    k->impl = kg_r64(tmp, 0); k->impl2 = layout; k->impl3 = dsl; k->impl4 = module;
+    free(tmp);
+    return 0;
+}
+fn vk_kernel_free(ctx: *KgCtx, k: *KgKernel) {
+    let c = ctx->impl as *VkC;
+    vk_flush(ctx);
+    callp(vk_DestroyPipeline, c->dev, k->impl, 0);
+    callp(vk_DestroyPipeLayout, c->dev, k->impl2, 0);
+    callp(vk_DestroyDSL, c->dev, k->impl3, 0);
+    callp(vk_DestroyShaderModule, c->dev, k->impl4, 0);
+}
+
+fn vk_launch(ctx: *KgCtx, k: *KgKernel, a: *KgArgs, gx: int, gy: int, gz: int) -> int {
+    let c = ctx->impl as *VkC;
+    let p = k->prog;
+    if (c->recording != 0 && c->ndisp >= 3500) { if (vk_flush(ctx) != 0) { return -1; } }
+    if (vk_begin(c) != 0) { return -1; }
+    let tmp = alloc(64);
+    // a descriptor set for this dispatch
+    let sl = alloc(8);
+    kg_w64(sl, 0, k->impl3);
+    let dai = alloc(40);
+    kg_w32(dai, 0, 34); kg_w64(dai, 16, c->dpool); kg_w32(dai, 24, 1); kg_wptr(dai, 32, sl);
+    let r = kg_ret32(callp(vk_AllocDescSets, c->dev, dai, tmp));
+    free(sl); free(dai);
+    if (r != 0) { kg_set_error("vulkan: out of descriptor sets"); free(tmp); return -1; }
+    let dset = kg_r64(tmp, 0);
+    let nb = p->nbuf;
+    let wr = alloc((nb + 1) * 64);
+    let bi = alloc((nb + 1) * 24);
+    for (i in 0..nb) {
+        let b = a->bufs[i] as *KgBuf;
+        kg_w64(bi, i * 24, b->impl); kg_w64(bi, i * 24 + 8, 0); kg_w64(bi, i * 24 + 16, b->bytes);
+        kg_w32(wr, i * 64, 35); kg_w64(wr, i * 64 + 16, dset); kg_w32(wr, i * 64 + 24, i); kg_w32(wr, i * 64 + 32, 1);
+        kg_w32(wr, i * 64 + 36, 7); kg_wptr(wr, i * 64 + 48, bi + i * 24);
+    }
+    if (nb > 0) { callp(vk_UpdateDescSets, c->dev, nb, wr, 0, 0); }
+    free(wr); free(bi);
+    callp(vk_CmdBindPipeline, c->cb, 1, k->impl);
+    kg_w64(tmp, 8, dset);
+    callp(vk_CmdBindDescSets, c->cb, 1, k->impl2, 0, 1, tmp + 8, 0, 0);
+    if (p->nsc > 0) {
+        let pv = alloc(4 * p->nsc + 4);
+        for (i in 0..p->nsc) { kg_w32(pv, i * 4, a->sc[i]); }
+        callp(vk_CmdPushConstants, c->cb, k->impl2, 0x20, 0, 4 * p->nsc, pv);
+        free(pv);
+    }
+    callp(vk_CmdDispatch, c->cb, gx, gy, gz);
+    vk_barrier(c);
+    c->ndisp++;
+    free(tmp);
+    return 0;
+}
+
+var kg_vk_backend_obj: KgBackend;
+fn kg_vk_backend() -> *KgBackend {
+    let b = &kg_vk_backend_obj;
+    b->id = KG_BE_VULKAN; b->name = "vulkan";
+    b->enumerate = vk_enumerate; b->open = vk_open; b->close = vk_close;
+    b->buf_new = vk_buf_new; b->buf_free = vk_buf_free; b->buf_write = vk_buf_write; b->buf_read = vk_buf_read;
+    b->buf_copy = vk_buf_copy; b->buf_zero = vk_buf_zero;
+    b->kernel_new = vk_kernel_new; b->kernel_free = vk_kernel_free; b->launch = vk_launch; b->sync = vk_sync;
+    return b;
+}

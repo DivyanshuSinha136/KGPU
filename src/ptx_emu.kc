@@ -1,0 +1,381 @@
+// ptx_emu.kc -- an interpreter for the PTX that emit_ptx.kc produces, wrapped in the CUDA driver API calls the CUDA backend uses.
+// It exists to test the PTX generator and the CUDA backend on machines without an NVIDIA GPU: with KGPU_CUDA_EMU=1 a CUDA device
+// "KGPU CUDA emulator" appears, and everything that runs on a real CUDA device (GEMM, sort, FFT, ...) runs on it through the very same
+// backend code, executing the generated PTX.  It understands only the instruction subset the emitter writes; it is not a general PTX VM.
+// Math is evaluated in double precision and rounded to f32 (so approximate hardware instructions are exact here).
+// Author: Divyanshu Sinha (MIT License)
+import "types.kc";
+import "util.kc";
+
+// ---- memory: every allocation is recorded so that each load / store is bounds-checked
+var em_ptr: int[8192]; var em_len: int[8192]; var em_n: int; var em_last: int; var em_oob: int;
+fn em_alloc(n: int) -> int {
+    if (em_n >= 8192) { return 0; }
+    let m = alloc(n + 16); memset(m, 0, n + 16);
+    em_ptr[em_n] = m as int; em_len[em_n] = n; em_n++;
+    return m as int;
+}
+fn em_free(p: int) {
+    for (i in 0..em_n) { if (em_ptr[i] == p) { free(p as *u8); em_n--; em_ptr[i] = em_ptr[em_n]; em_len[i] = em_len[em_n]; em_last = 0; return; } }
+}
+fn em_ok(a: int, n: int) -> bool {
+    if (em_last < em_n && a >= em_ptr[em_last] && a + n <= em_ptr[em_last] + em_len[em_last]) { return true; }
+    for (i in 0..em_n) { if (a >= em_ptr[i] && a + n <= em_ptr[i] + em_len[i]) { em_last = i; return true; } }
+    return false;
+}
+
+// ---- a decoded module (one kernel)
+const PE_MOV = 1; const PE_LDP = 2; const PE_LDG = 3; const PE_STG = 4; const PE_LDS = 5; const PE_STS = 6; const PE_CVTA = 7; const PE_ADD = 8; const PE_SUB = 9;
+const PE_MUL = 10; const PE_MULW = 11; const PE_MAD = 12; const PE_DIV = 13; const PE_REM = 14; const PE_MIN = 15; const PE_MAX = 16; const PE_ABS = 17; const PE_NEG = 18;
+const PE_NOT = 19; const PE_AND = 20; const PE_OR = 21; const PE_XOR = 22; const PE_SHL = 23; const PE_SHR = 24; const PE_SETP = 25; const PE_SELP = 26; const PE_CVT = 27;
+const PE_FMA = 28; const PE_SQRT = 29; const PE_RSQRT = 30; const PE_RCP = 31; const PE_SIN = 32; const PE_COS = 33; const PE_EX2 = 34; const PE_LG2 = 35; const PE_POPC = 36;
+const PE_CLZ = 37; const PE_BREV = 38; const PE_ATOM = 39; const PE_BAR = 40; const PE_BRA = 41; const PE_RET = 42;
+const PT_U32 = 1; const PT_S32 = 2; const PT_F32 = 3; const PT_B32 = 4; const PT_PRED = 5; const PT_U64 = 6;
+struct PIns { op: int, t: int, t2: int, cmp: int, rm: int, d: int, a: int, b: int, c: int, e: int, pred: int, pneg: int, lbl: int, aop: int }
+struct PMod {
+    ins: *PIns, n: int, nregs: int, imm: *int, nimm: int, nparam: int, nbuf: int, bx: int, by: int, bz: int, shbytes: int,
+    cn: int[16], cbase: int[16], ccount: int[16], nc: int, spbase: int,
+    shname: int[16], shoff: int[16], nsh: int, lname: int[512], lpos: int[512], nl: int, err: *u8
+}
+
+fn pe_type(s: *u8) -> int {
+    if (strcmp(s, "u32") == 0) { return PT_U32; } if (strcmp(s, "s32") == 0) { return PT_S32; } if (strcmp(s, "f32") == 0) { return PT_F32; }
+    if (strcmp(s, "b32") == 0) { return PT_B32; } if (strcmp(s, "pred") == 0) { return PT_PRED; } if (strcmp(s, "u64") == 0) { return PT_U64; }
+    return 0;
+}
+fn pe_hex(s: *u8, from: int) -> int {
+    var v = 0; var i = from;
+    while (s[i] != 0) { let c = s[i] as int; var d = 0; if (c >= 48 && c <= 57) { d = c - 48; } else if (c >= 97 && c <= 102) { d = c - 87; } else if (c >= 65 && c <= 70) { d = c - 55; } else { break; } v = v * 16 + d; i++; }
+    return v;
+}
+fn pe_imm(m: *PMod, v: int) -> int { m->imm[m->nimm] = v; m->nimm++; return -(m->nimm); }
+fn pe_cls(m: *PMod, s: *u8, i0: int, nlen: int) -> int {
+    for (c in 0..m->nc) { let nm = m->cn[c] as *u8; var ok = strlen(nm) == nlen; if (ok) { for (k in 0..nlen) { if (nm[k] != s[i0 + k]) { ok = false; break; } } } if (ok) { return c; } }
+    return -1;
+}
+/// an operand: >= 0 a register slot, < 0 an immediate
+fn pe_opnd(m: *PMod, s0: *u8) -> int {
+    var s = s0; while (s[0] == ' ') { s = s + 1; }
+    if (s[0] == '%') {
+        if (strncmp(s, "%tid.", 5) == 0) { return m->spbase + (s[5] - 'x'); }
+        if (strncmp(s, "%ntid.", 6) == 0) { return m->spbase + 3 + (s[6] - 'x'); }
+        if (strncmp(s, "%ctaid.", 7) == 0) { return m->spbase + 6 + (s[7] - 'x'); }
+        if (strncmp(s, "%nctaid.", 8) == 0) { return m->spbase + 9 + (s[8] - 'x'); }
+        var k = 1; while (s[k] >= 'a' && s[k] <= 'z') { k++; }
+        let c = pe_cls(m, s, 1, k - 1);
+        if (c < 0) { m->err = "unknown register"; return 0; }
+        return m->cbase[c] + atoi(s + k);
+    }
+    if (s[0] == '0' && s[1] == 'f') { return pe_imm(m, pe_hex(s, 2)); }
+    if (s[0] == '0' && s[1] == 'x') { return pe_imm(m, pe_hex(s, 2)); }
+    if ((s[0] >= '0' && s[0] <= '9') || s[0] == '-') { return pe_imm(m, atoi(s)); }
+    if (s[0] == 's' && s[1] == 'h') { for (i in 0..m->nsh) { if (strcmp(m->shname[i] as *u8, s) == 0) { return pe_imm(m, m->shoff[i]); } } }
+    m->err = "unknown operand"; return 0;
+}
+fn pe_trim(s: *u8) -> *u8 { var p = s; while (p[0] == ' ' || p[0] == 9) { p = p + 1; } var n = strlen(p); while (n > 0 && (p[n - 1] == ' ' || p[n - 1] == ';' || p[n - 1] == 13)) { p[n - 1] = 0; n--; } return p; }
+/// split `s` at `sep` into up to 6 pieces (in place); returns the count
+fn pe_split(s: *u8, sep: int, out: *int) -> int {
+    var n = 0; out[0] = s as int; n = 1; var depth = 0;
+    var i = 0;
+    while (s[i] != 0) { if (s[i] == '[') { depth++; } if (s[i] == ']') { depth--; } if (s[i] == sep && depth == 0 && n < 8) { s[i] = 0; out[n] = (s + i + 1) as int; n++; } i++; }
+    return n;
+}
+fn pe_addr(m: *PMod, s0: *u8) -> int {                // [reg] or [param]
+    let s = pe_trim(s0);
+    if (s[0] != '[') { return pe_opnd(m, s); }
+    let inner = strdup(s + 1); inner[strlen(inner) - 1] = 0;
+    return pe_opnd(m, inner);
+}
+fn pe_label(m: *PMod, name: *u8) -> int {
+    for (i in 0..m->nl) { if (strcmp(m->lname[i] as *u8, name) == 0) { return i; } }
+    m->lname[m->nl] = strdup(name) as int; m->lpos[m->nl] = -1; m->nl++; return m->nl - 1;
+}
+
+/// decode the PTX text of one kernel
+fn pe_parse(text: *u8) -> *PMod {
+    let m = alloc(sizeof(PMod)) as *PMod; memset(m as *u8, 0, sizeof(PMod));
+    let tl = strlen(text);
+    var lines = 1; for (i in 0..tl) { if (text[i] == 10) { lines++; } }
+    m->ins = alloc(lines * sizeof(PIns)) as *PIns; m->imm = alloc((lines * 4 + 64) * 8) as *int;
+    m->err = null;
+    var pos = 0; var inbody = false; var nreg = 0;
+    var paramtys: int[40];
+    while (pos < tl && m->err == null) {
+        var e = pos; while (e < tl && text[e] != 10) { e++; }
+        let line = alloc(e - pos + 2) as *u8; memcpy(line, text + pos, e - pos); line[e - pos] = 0; pos = e + 1;
+        var ln = pe_trim(line);
+        if (ln[0] == 0 || (ln[0] == '/' && ln[1] == '/')) { continue; }
+        if (!inbody) {
+            if (strncmp(ln, ".shared", 7) == 0) {                      // .shared .align 4 .b8 sh0[4096];
+                var k = 0; while (ln[k] != 0 && !(ln[k] == 's' && ln[k + 1] == 'h' && ln[k - 1] == ' ')) { k++; }
+                var b = k; while (ln[b] != '[') { b++; } var nm = alloc(b - k + 1) as *u8; memcpy(nm, ln + k, b - k); nm[b - k] = 0;
+                m->shname[m->nsh] = nm as int; m->shoff[m->nsh] = m->shbytes; m->nsh++; m->shbytes = m->shbytes + atoi(ln + b + 1);
+            } else if (strncmp(ln, ".visible", 8) == 0) {              // .visible .entry name(.param .u64 b0, .param .u32 s0 ...)
+                var k = 0; while (ln[k] != '(') { k++; }
+                var j = k + 1; var cnt = 0; var nb = 0;
+                while (ln[j] != 0 && ln[j] != ')') {
+                    if (ln[j] == '.' && strncmp(ln + j, ".param", 6) == 0) {
+                        var q = j + 7; while (ln[q] == ' ') { q++; } var tq = q + 1; var te = tq; while (ln[te] != ' ') { te++; }
+                        let tn = alloc(te - tq + 1) as *u8; memcpy(tn, ln + tq, te - tq); tn[te - tq] = 0; paramtys[cnt] = pe_type(tn);
+                        var nq = te; while (ln[nq] == ' ') { nq++; } if (ln[nq] == 'b') { nb++; }
+                        cnt++; j = te;
+                    } else { j++; }
+                }
+                m->nparam = cnt; m->nbuf = nb;
+            } else if (strncmp(ln, ".maxntid", 8) == 0) {
+                var parts: int[8]; let c = pe_split(pe_trim(ln + 8), ',', &parts[0]);
+                m->bx = atoi(pe_trim(parts[0] as *u8)); m->by = atoi(pe_trim(parts[1] as *u8)); m->bz = atoi(pe_trim(parts[2] as *u8));
+            } else if (ln[0] == '{') { inbody = true; }
+            continue;
+        }
+        if (ln[0] == '}') { break; }
+        if (strncmp(ln, ".reg", 4) == 0) {                             // .reg .u32 %u<1070>;
+            var k = 0; while (ln[k] != '%') { k++; } var a = k + 1; var b = a; while (ln[b] != '<') { b++; }
+            let nm = alloc(b - a + 1) as *u8; memcpy(nm, ln + a, b - a); nm[b - a] = 0;
+            let cnt = atoi(ln + b + 1);
+            m->cn[m->nc] = nm as int; m->cbase[m->nc] = nreg; m->ccount[m->nc] = cnt; nreg = nreg + cnt; m->nc++;
+            m->spbase = nreg;
+            continue;
+        }
+        if (ln[strlen(ln) - 1] == ':' || ((ln[strlen(ln) - 1] == ':') )) { }
+        let ll = strlen(ln);
+        if (ln[0] == '$') {                                            // label
+            ln[ll - 1] = 0; let id = pe_label(m, ln); m->lpos[id] = m->n; continue;
+        }
+        let ins = &m->ins[m->n]; memset(ins as *u8, 0, sizeof(PIns)); ins->pred = -1; ins->d = -1; ins->a = -1; ins->b = -1; ins->c = -1; ins->e = -1;
+        if (ln[0] == '@') {
+            var k = 1; if (ln[1] == '!') { ins->pneg = 1; k = 2; }
+            var sp = k; while (ln[sp] != ' ') { sp++; } ln[sp] = 0; ins->pred = pe_opnd(m, ln + k); ln = pe_trim(ln + sp + 1);
+        }
+        var sp = 0; while (ln[sp] != 0 && ln[sp] != ' ') { sp++; }
+        var opsText: *u8 = ""; if (ln[sp] == ' ') { ln[sp] = 0; opsText = pe_trim(ln + sp + 1); }
+        var toks: int[8]; let nt = pe_split(ln, '.', &toks[0]);
+        let t0 = toks[0] as *u8; let t1 = nt > 1 ? (toks[1] as *u8) : ""; let t2 = nt > 2 ? (toks[2] as *u8) : "";
+        let tl_ = pe_type(toks[nt - 1] as *u8);
+        var ops: int[8]; let no = pe_split(opsText, ',', &ops[0]);
+        ins->t = tl_;
+        var op = 0;
+        if (strcmp(t0, "mov") == 0) { op = PE_MOV; } else if (strcmp(t0, "ld") == 0) { op = strcmp(t1, "param") == 0 ? PE_LDP : (strcmp(t1, "global") == 0 ? PE_LDG : PE_LDS); }
+        else if (strcmp(t0, "st") == 0) { op = strcmp(t1, "global") == 0 ? PE_STG : PE_STS; } else if (strcmp(t0, "cvta") == 0) { op = PE_CVTA; }
+        else if (strcmp(t0, "add") == 0) { op = PE_ADD; } else if (strcmp(t0, "sub") == 0) { op = PE_SUB; }
+        else if (strcmp(t0, "mul") == 0) { op = strcmp(t1, "wide") == 0 ? PE_MULW : PE_MUL; } else if (strcmp(t0, "mad") == 0) { op = PE_MAD; }
+        else if (strcmp(t0, "div") == 0) { op = PE_DIV; } else if (strcmp(t0, "rem") == 0) { op = PE_REM; } else if (strcmp(t0, "min") == 0) { op = PE_MIN; }
+        else if (strcmp(t0, "max") == 0) { op = PE_MAX; } else if (strcmp(t0, "abs") == 0) { op = PE_ABS; } else if (strcmp(t0, "neg") == 0) { op = PE_NEG; }
+        else if (strcmp(t0, "not") == 0) { op = PE_NOT; } else if (strcmp(t0, "and") == 0) { op = PE_AND; } else if (strcmp(t0, "or") == 0) { op = PE_OR; }
+        else if (strcmp(t0, "xor") == 0) { op = PE_XOR; } else if (strcmp(t0, "shl") == 0) { op = PE_SHL; } else if (strcmp(t0, "shr") == 0) { op = PE_SHR; }
+        else if (strcmp(t0, "setp") == 0) {
+            op = PE_SETP; ins->cmp = strcmp(t1, "eq") == 0 ? 1 : (strcmp(t1, "ne") == 0 ? 2 : (strcmp(t1, "lt") == 0 ? 3 : (strcmp(t1, "le") == 0 ? 4 : (strcmp(t1, "gt") == 0 ? 5 : (strcmp(t1, "ge") == 0 ? 6 : (strcmp(t1, "neu") == 0 ? 7 : 8))))));
+        }
+        else if (strcmp(t0, "selp") == 0) { op = PE_SELP; }
+        else if (strcmp(t0, "cvt") == 0) {
+            op = PE_CVT; ins->t = pe_type(toks[nt - 2] as *u8); ins->t2 = tl_;
+            ins->rm = strcmp(t1, "rni") == 0 ? 1 : (strcmp(t1, "rzi") == 0 ? 2 : (strcmp(t1, "rmi") == 0 ? 3 : (strcmp(t1, "rpi") == 0 ? 4 : 0)));
+        }
+        else if (strcmp(t0, "fma") == 0) { op = PE_FMA; } else if (strcmp(t0, "sqrt") == 0) { op = PE_SQRT; } else if (strcmp(t0, "rsqrt") == 0) { op = PE_RSQRT; }
+        else if (strcmp(t0, "rcp") == 0) { op = PE_RCP; } else if (strcmp(t0, "sin") == 0) { op = PE_SIN; } else if (strcmp(t0, "cos") == 0) { op = PE_COS; }
+        else if (strcmp(t0, "ex2") == 0) { op = PE_EX2; } else if (strcmp(t0, "lg2") == 0) { op = PE_LG2; } else if (strcmp(t0, "popc") == 0) { op = PE_POPC; }
+        else if (strcmp(t0, "clz") == 0) { op = PE_CLZ; } else if (strcmp(t0, "brev") == 0) { op = PE_BREV; }
+        else if (strcmp(t0, "atom") == 0) {
+            op = PE_ATOM; ins->aop = strcmp(t2, "add") == 0 ? 1 : (strcmp(t2, "min") == 0 ? 2 : (strcmp(t2, "max") == 0 ? 3 : (strcmp(t2, "and") == 0 ? 4 : (strcmp(t2, "or") == 0 ? 5 : (strcmp(t2, "xor") == 0 ? 6 : (strcmp(t2, "exch") == 0 ? 7 : 8))))));
+        }
+        else if (strcmp(t0, "bar") == 0) { op = PE_BAR; } else if (strcmp(t0, "bra") == 0) { op = PE_BRA; } else if (strcmp(t0, "ret") == 0) { op = PE_RET; }
+        else { m->err = f"unsupported PTX instruction: {t0}"; }
+        ins->op = op;
+        if (op == PE_BRA) { ins->lbl = pe_label(m, pe_trim(ops[0] as *u8)); }
+        else if (op == PE_LDP) { ins->d = pe_opnd(m, ops[0] as *u8); let pn = pe_trim(ops[1] as *u8); let nm = pn + 1; ins->a = pn[1] == 'b' ? atoi(pn + 2) : m->nbuf + atoi(pn + 2); }
+        else if (op == PE_LDG || op == PE_LDS) { ins->d = pe_opnd(m, ops[0] as *u8); ins->a = pe_addr(m, ops[1] as *u8); }
+        else if (op == PE_STG || op == PE_STS) { ins->a = pe_addr(m, ops[0] as *u8); ins->b = pe_opnd(m, ops[1] as *u8); }
+        else if (op == PE_ATOM) { ins->d = pe_opnd(m, ops[0] as *u8); ins->a = pe_addr(m, ops[1] as *u8); ins->b = pe_opnd(m, ops[2] as *u8); if (no > 3) { ins->c = pe_opnd(m, ops[3] as *u8); } }
+        else if (op != PE_BAR && op != PE_RET) {
+            if (no > 0) { ins->d = pe_opnd(m, ops[0] as *u8); } if (no > 1) { ins->a = pe_opnd(m, ops[1] as *u8); } if (no > 2) { ins->b = pe_opnd(m, ops[2] as *u8); }
+            if (no > 3) { ins->c = pe_opnd(m, ops[3] as *u8); }
+        }
+        m->n++;
+    }
+    m->nregs = nreg + 12 + 4;
+    for (i in 0..m->n) { if (m->ins[i].op == PE_BRA) { let tgt = m->lpos[m->ins[i].lbl]; if (tgt < 0) { m->err = "branch to an unknown label"; } m->ins[i].lbl = tgt; } }
+    return m;
+}
+
+// ---- execution
+fn pe_u(r: *int, m: *PMod, c: int) -> int { return (c >= 0 ? r[c] : m->imm[-c - 1]) & 0xFFFFFFFF; }
+fn pe_s(r: *int, m: *PMod, c: int) -> int { let v = pe_u(r, m, c); return v >= 0x80000000 ? v - 0x100000000 : v; }
+fn pe_f(r: *int, m: *PMod, c: int) -> float { return kg_bitsf32(pe_u(r, m, c)); }
+fn pe_q(r: *int, m: *PMod, c: int) -> int { return c >= 0 ? r[c] : m->imm[-c - 1]; }
+fn pe_wf(r: *int, d: int, x: float) { r[d] = kg_f32bits(kg_rnd32(x)); }
+fn pe_rne(x: float) -> float { var r = floor(x + 0.5); if (r - x == 0.5 && (r - 2.0 * floor(r / 2.0)) != 0.0) { r = r - 1.0; } return r; }
+fn pe_satu(x: float) -> int { if (x != x || x <= 0.0) { return 0; } if (x >= 4294967295.0) { return 4294967295; } return x as int; }
+fn pe_sats(x: float) -> int { if (x != x) { return 0; } if (x >= 2147483647.0) { return 2147483647; } if (x <= -2147483648.0) { return -2147483648; } return x as int; }
+
+/// run one thread until it reaches a barrier (1) or exits (2)
+fn pe_thread(m: *PMod, r: *int, pc0: int, params: *int, bufs: *u8, sh: *u8, pcout: *int) -> int {
+    var pc = pc0;
+    while (pc < m->n) {
+        let q = &m->ins[pc];
+        if (q->pred >= 0) { let pv = r[q->pred] != 0; if ((q->pneg != 0 && pv) || (q->pneg == 0 && !pv)) { pc++; continue; } }
+        let op = q->op; let t = q->t; let d = q->d;
+        if (op == PE_BRA) { pc = q->lbl; continue; }
+        if (op == PE_RET) { *pcout = pc; return 2; }
+        if (op == PE_BAR) { *pcout = pc + 1; return 1; }
+        if (op == PE_MOV || op == PE_CVTA) { r[d] = t == PT_U64 ? pe_q(r, m, q->a) : pe_u(r, m, q->a); if (t == PT_PRED) { r[d] = pe_u(r, m, q->a) != 0 ? 1 : 0; } }
+        else if (op == PE_LDP) { r[d] = t == PT_U64 ? params[q->a] : (params[q->a] & 0xFFFFFFFF); }
+        else if (op == PE_LDG) {
+            let a = r[q->a]; if (!em_ok(a, 4)) { em_oob++; r[d] = 0; } else { r[d] = *(a as *u32) as int; }
+        }
+        else if (op == PE_STG) { let a = r[q->a]; if (!em_ok(a, 4)) { em_oob++; } else { *(a as *u32) = pe_u(r, m, q->b) as u32; } }
+        else if (op == PE_LDS) { r[d] = *((sh + r[q->a]) as *u32) as int; }
+        else if (op == PE_STS) { *((sh + r[q->a]) as *u32) = pe_u(r, m, q->b) as u32; }
+        else if (op == PE_ADD || op == PE_SUB || op == PE_MUL) {
+            if (t == PT_F32) { let x = pe_f(r, m, q->a); let y = pe_f(r, m, q->b); pe_wf(r, d, op == PE_ADD ? x + y : (op == PE_SUB ? x - y : x * y)); }
+            else if (t == PT_U64) { let x = pe_q(r, m, q->a); let y = pe_q(r, m, q->b); r[d] = op == PE_ADD ? x + y : (op == PE_SUB ? x - y : x * y); }
+            else { let x = pe_u(r, m, q->a); let y = pe_u(r, m, q->b); r[d] = (op == PE_ADD ? x + y : (op == PE_SUB ? x - y : x * y)) & 0xFFFFFFFF; }
+        }
+        else if (op == PE_MULW) { r[d] = t == PT_S32 ? pe_s(r, m, q->a) * pe_s(r, m, q->b) : pe_u(r, m, q->a) * pe_u(r, m, q->b); }
+        else if (op == PE_MAD) { r[d] = (pe_u(r, m, q->a) * pe_u(r, m, q->b) + pe_u(r, m, q->c)) & 0xFFFFFFFF; }
+        else if (op == PE_DIV) {
+            if (t == PT_F32) { pe_wf(r, d, pe_f(r, m, q->a) / pe_f(r, m, q->b)); }
+            else if (t == PT_S32) { let y = pe_s(r, m, q->b); r[d] = y == 0 ? 0xFFFFFFFF : (pe_s(r, m, q->a) / y) & 0xFFFFFFFF; }
+            else { let y = pe_u(r, m, q->b); r[d] = y == 0 ? 0xFFFFFFFF : pe_u(r, m, q->a) / y; }
+        }
+        else if (op == PE_REM) {
+            if (t == PT_S32) { let y = pe_s(r, m, q->b); r[d] = y == 0 ? 0xFFFFFFFF : (pe_s(r, m, q->a) % y) & 0xFFFFFFFF; }
+            else { let y = pe_u(r, m, q->b); r[d] = y == 0 ? 0xFFFFFFFF : pe_u(r, m, q->a) % y; }
+        }
+        else if (op == PE_MIN || op == PE_MAX) {
+            if (t == PT_F32) { let x = pe_f(r, m, q->a); let y = pe_f(r, m, q->b); var z = 0.0; if (x != x) { z = y; } else if (y != y) { z = x; } else if (op == PE_MIN) { z = x < y ? x : y; } else { z = x > y ? x : y; } pe_wf(r, d, z); }
+            else if (t == PT_S32) { let x = pe_s(r, m, q->a); let y = pe_s(r, m, q->b); r[d] = (op == PE_MIN ? (x < y ? x : y) : (x > y ? x : y)) & 0xFFFFFFFF; }
+            else { let x = pe_u(r, m, q->a); let y = pe_u(r, m, q->b); r[d] = op == PE_MIN ? (x < y ? x : y) : (x > y ? x : y); }
+        }
+        else if (op == PE_ABS) { if (t == PT_F32) { let x = pe_f(r, m, q->a); pe_wf(r, d, x < 0.0 ? 0.0 - x : x); if (x == 0.0) { r[d] = 0; } } else { let x = pe_s(r, m, q->a); r[d] = (x < 0 ? 0 - x : x) & 0xFFFFFFFF; } }
+        else if (op == PE_NEG) { if (t == PT_F32) { r[d] = pe_u(r, m, q->a) ^ 0x80000000; } else { r[d] = (0 - pe_u(r, m, q->a)) & 0xFFFFFFFF; } }
+        else if (op == PE_NOT) { if (t == PT_PRED) { r[d] = r[q->a] != 0 ? 0 : 1; } else { r[d] = (~pe_u(r, m, q->a)) & 0xFFFFFFFF; } }
+        else if (op == PE_AND || op == PE_OR || op == PE_XOR) {
+            let x = t == PT_PRED ? r[q->a] : pe_u(r, m, q->a); let y = t == PT_PRED ? r[q->b] : pe_u(r, m, q->b);
+            r[d] = op == PE_AND ? (x & y) : (op == PE_OR ? (x | y) : (x ^ y));
+        }
+        else if (op == PE_SHL) { let n = pe_u(r, m, q->b); r[d] = n >= 32 ? 0 : (pe_u(r, m, q->a) << n) & 0xFFFFFFFF; }
+        else if (op == PE_SHR) {
+            let n = pe_u(r, m, q->b);
+            if (t == PT_S32) { let x = pe_s(r, m, q->a); r[d] = (n >= 32 ? (x < 0 ? -1 : 0) : (x >> n)) & 0xFFFFFFFF; } else { r[d] = n >= 32 ? 0 : pe_u(r, m, q->a) >> n; }
+        }
+        else if (op == PE_SETP) {
+            var res = false; let c = q->cmp;
+            if (t == PT_F32) {
+                let x = pe_f(r, m, q->a); let y = pe_f(r, m, q->b); let nan = x != x || y != y;
+                if (c == 8) { res = nan; } else if (c == 7) { res = nan || x != y; } else if (nan) { res = false; }
+                else { res = c == 1 ? x == y : (c == 2 ? x != y : (c == 3 ? x < y : (c == 4 ? x <= y : (c == 5 ? x > y : x >= y)))); }
+            } else if (t == PT_S32) { let x = pe_s(r, m, q->a); let y = pe_s(r, m, q->b); res = c == 1 ? x == y : (c == 2 ? x != y : (c == 3 ? x < y : (c == 4 ? x <= y : (c == 5 ? x > y : x >= y)))); }
+            else { let x = pe_u(r, m, q->a); let y = pe_u(r, m, q->b); res = c == 1 ? x == y : (c == 2 ? x != y : (c == 3 ? x < y : (c == 4 ? x <= y : (c == 5 ? x > y : x >= y)))); }
+            r[d] = res ? 1 : 0;
+        }
+        else if (op == PE_SELP) { r[d] = r[q->c] != 0 ? pe_u(r, m, q->a) : pe_u(r, m, q->b); }
+        else if (op == PE_CVT) {
+            let t2 = q->t2;
+            if (t == PT_F32) {
+                if (t2 == PT_F32) {
+                    let x = pe_f(r, m, q->a);
+                    pe_wf(r, d, q->rm == 1 ? pe_rne(x) : (q->rm == 2 ? (x < 0.0 ? ceil(x) : floor(x)) : (q->rm == 3 ? floor(x) : (q->rm == 4 ? ceil(x) : x))));
+                } else if (t2 == PT_S32) { pe_wf(r, d, pe_s(r, m, q->a) as float); } else { pe_wf(r, d, pe_u(r, m, q->a) as float); }
+            } else if (t2 == PT_F32) {
+                let x = pe_f(r, m, q->a); let y = q->rm == 1 ? pe_rne(x) : (q->rm == 3 ? floor(x) : (q->rm == 4 ? ceil(x) : (x < 0.0 ? ceil(x) : floor(x))));
+                r[d] = t == PT_S32 ? pe_sats(y) & 0xFFFFFFFF : pe_satu(y);
+            } else { r[d] = pe_u(r, m, q->a); }
+        }
+        else if (op == PE_FMA) { pe_wf(r, d, pe_f(r, m, q->a) * pe_f(r, m, q->b) + pe_f(r, m, q->c)); }
+        else if (op == PE_SQRT) { pe_wf(r, d, sqrt(pe_f(r, m, q->a))); }
+        else if (op == PE_RSQRT) { pe_wf(r, d, 1.0 / sqrt(pe_f(r, m, q->a))); }
+        else if (op == PE_RCP) { pe_wf(r, d, 1.0 / pe_f(r, m, q->a)); }
+        else if (op == PE_SIN) { pe_wf(r, d, sin(pe_f(r, m, q->a))); }
+        else if (op == PE_COS) { pe_wf(r, d, cos(pe_f(r, m, q->a))); }
+        else if (op == PE_EX2) { let x = pe_f(r, m, q->a); pe_wf(r, d, x > 128.0 ? 1.0e39 : exp(x * 0.6931471805599453)); }
+        else if (op == PE_LG2) { let x = pe_f(r, m, q->a); pe_wf(r, d, x == 0.0 ? -1.0e39 : (x < 0.0 ? 0.0 / 0.0 : log(x) / 0.6931471805599453)); }
+        else if (op == PE_POPC) { var x = pe_u(r, m, q->a); var z = 0; while (x != 0) { z = z + (x & 1); x = x >> 1; } r[d] = z; }
+        else if (op == PE_CLZ) { var x = pe_u(r, m, q->a); var z = 32; while (x != 0) { z--; x = x >> 1; } r[d] = z; }
+        else if (op == PE_BREV) { var x = pe_u(r, m, q->a); var z = 0; for (i in 0..32) { z = (z << 1) | (x & 1); x = x >> 1; } r[d] = z; }
+        else if (op == PE_ATOM) {
+            let a = r[q->a]; var old = 0;
+            if (!em_ok(a, 4)) { em_oob++; }
+            else {
+                old = *(a as *u32) as int; let v = pe_u(r, m, q->b); var nw = old; let ao = q->aop; let sg = t == PT_S32;
+                if (ao == 1) { nw = (old + v) & 0xFFFFFFFF; }
+                else if (ao == 2) { nw = sg ? (kg_s32(old) < kg_s32(v) ? old : v) : (old < v ? old : v); } else if (ao == 3) { nw = sg ? (kg_s32(old) > kg_s32(v) ? old : v) : (old > v ? old : v); }
+                else if (ao == 4) { nw = old & v; } else if (ao == 5) { nw = old | v; } else if (ao == 6) { nw = old ^ v; } else if (ao == 7) { nw = v; }
+                else { if (old == v) { nw = pe_u(r, m, q->c); } }
+                *(a as *u32) = nw as u32;
+            }
+            r[d] = old;
+        }
+        else { *pcout = pc; return 3; }
+        pc++;
+    }
+    *pcout = pc; return 2;
+}
+
+/// run a grid.  `params` holds the raw argument values in declaration order.
+fn pe_launch(m: *PMod, gx: int, gy: int, gz: int, bx: int, by: int, bz: int, params: *int) -> int {
+    if (m->err != null) { kg_set_error(m->err); return -1; }
+    let nt = bx * by * bz;
+    let regs = alloc(nt * m->nregs * 8 + 64) as *int; let pcs = alloc(nt * 8 + 8) as *int; let st = alloc(nt * 8 + 8) as *int;
+    let sh = alloc(m->shbytes + 16);
+    for (cz in 0..gz) { for (cy in 0..gy) { for (cx in 0..gx) {
+        memset(sh, 0, m->shbytes + 16);
+        for (t in 0..nt) {
+            let r = regs + t * m->nregs; pcs[t] = 0; st[t] = 0;
+            let tx = t % bx; let ty = (t / bx) % by; let tz = t / (bx * by);
+            r[m->spbase] = tx; r[m->spbase + 1] = ty; r[m->spbase + 2] = tz; r[m->spbase + 3] = bx; r[m->spbase + 4] = by; r[m->spbase + 5] = bz;
+            r[m->spbase + 6] = cx; r[m->spbase + 7] = cy; r[m->spbase + 8] = cz; r[m->spbase + 9] = gx; r[m->spbase + 10] = gy; r[m->spbase + 11] = gz;
+        }
+        var guard = 0;
+        while (true) {
+            var live = 0;
+            for (t in 0..nt) { if (st[t] == 0) { var np = 0; let s = pe_thread(m, regs + t * m->nregs, pcs[t], params, null, sh, &np); pcs[t] = np; st[t] = s; if (s == 3) { kg_set_error("the PTX emulator met an instruction it cannot run"); return -1; } } }
+            for (t in 0..nt) { if (st[t] == 1) { live++; } }
+            if (live == 0) { break; }
+            for (t in 0..nt) { if (st[t] == 1) { st[t] = 0; } }
+            guard++; if (guard > 100000) { kg_set_error("the PTX emulator: barrier loop"); return -1; }
+        }
+    } } }
+    free(regs as *u8); free(pcs as *u8); free(st as *u8); free(sh);
+    return 0;
+}
+
+// ---- the CUDA driver API, emulated (same signatures as the real functions, so callp(fnaddr(...)) can stand in for a dlsym'd symbol)
+var emu_ctx_made: int; var emu_launch_err: int;
+fn emu_cuInit(flags: int) -> int { return 0; }
+fn emu_cuDeviceGetCount(p: *int) -> int { *(p as *u32) = 1; return 0; }
+fn emu_cuDeviceGet(p: *int, ord: int) -> int { *(p as *u32) = 0; return 0; }
+fn emu_cuDeviceGetName(buf: *u8, len: int, dev: int) -> int { let nm = "KGPU CUDA emulator (PTX interpreter)"; memcpy(buf, nm, strlen(nm) + 1); return 0; }
+fn emu_cuDeviceGetAttribute(p: *int, attr: int, dev: int) -> int {
+    var v = 0;
+    if (attr == 1) { v = 1024; } else if (attr == 2) { v = 1024; } else if (attr == 3) { v = 1024; } else if (attr == 4) { v = 64; }
+    else if (attr == 5) { v = 2147483647; } else if (attr == 6) { v = 65535; } else if (attr == 7) { v = 65535; }
+    else if (attr == 8) { v = 49152; } else if (attr == 10) { v = 32; } else if (attr == 16) { v = 1; } else if (attr == 75) { v = 5; }
+    *(p as *u32) = v as u32; return 0;
+}
+fn emu_cuDeviceTotalMem(p: *int, dev: int) -> int { *p = 4294967296; return 0; }
+fn emu_cuCtxCreate(p: *int, flags: int, dev: int) -> int { *p = 1; return 0; }
+fn emu_cuCtxDestroy(c: int) -> int { return 0; }
+fn emu_cuCtxSetCurrent(c: int) -> int { return 0; }
+fn emu_cuMemAlloc(p: *int, n: int) -> int { let m = em_alloc(n); if (m == 0) { return 2; } *p = m; return 0; }
+fn emu_cuMemFree(p: int) -> int { em_free(p); return 0; }
+fn emu_cuMemcpyHtoD(dst: int, src: *u8, n: int) -> int { if (!em_ok(dst, n)) { em_oob++; return 1; } memcpy(dst as *u8, src, n); return 0; }
+fn emu_cuMemcpyDtoH(dst: *u8, src: int, n: int) -> int { if (!em_ok(src, n)) { em_oob++; return 1; } memcpy(dst, src as *u8, n); return 0; }
+fn emu_cuMemcpyDtoD(dst: int, src: int, n: int) -> int { if (!em_ok(dst, n) || !em_ok(src, n)) { em_oob++; return 1; } memcpy(dst as *u8, src as *u8, n); return 0; }
+fn emu_cuMemsetD8(dst: int, v: int, n: int) -> int { if (!em_ok(dst, n)) { em_oob++; return 1; } memset(dst as *u8, v & 255, n); return 0; }
+fn emu_cuModuleLoadData(pm: *int, image: *u8, nopt: int, opts: *int, vals: *int) -> int {
+    let m = pe_parse(image);
+    if (m->err != null) { return 218; }                       // CUDA_ERROR_INVALID_PTX
+    *pm = m as int; return 0;
+}
+fn emu_cuModuleGetFunction(pf: *int, mod: int, name: *u8) -> int { *pf = mod; return 0; }
+fn emu_cuModuleUnload(mod: int) -> int { return 0; }
+fn emu_cuLaunchKernel(f: int, gx: int, gy: int, gz: int, bx: int, by: int, bz: int, shmem: int, stream: int, params: *int, extra: int) -> int {
+    let m = f as *PMod;
+    let raw = alloc(40 * 8) as *int;
+    for (k in 0..m->nparam) { let pv = *(((params as *u8) + k * 8) as *int); raw[k] = k < m->nbuf ? *(pv as *int) : (*(pv as *u32) as int); }
+    let r = pe_launch(m, gx, gy, gz, bx, by, bz, raw);
+    free(raw as *u8);
+    return r == 0 ? 0 : 700;
+}
+fn emu_cuCtxSynchronize() -> int { return 0; }
+fn emu_cuGetErrorString(code: int, ps: *int) -> int { *ps = "emulated CUDA error" as int; return 0; }

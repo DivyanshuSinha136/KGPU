@@ -1,0 +1,363 @@
+// core.kc -- devices, contexts, buffers, kernels and launches: the public heart of kgpu.
+// Author: Divyanshu Sinha (MIT License)
+import "cpu.kc";
+import "cl.kc";
+import "cuda.kc";
+import "d3d12.kc";
+#ifdef KG_WITH_VULKAN
+import "vk.kc";
+#endif
+#ifdef KG_WITH_METAL
+import "mtl.kc";
+#endif
+
+var kg_inited: int;
+var kg_backends: int[8];
+
+fn kg_backend(id: int) -> *KgBackend { return kg_backends[id] as *KgBackend; }
+
+fn kg_backend_name(id: int) -> *u8 {
+    return match (id) { KG_BE_CPU => "cpu", KG_BE_VULKAN => "vulkan", KG_BE_OPENCL => "opencl", KG_BE_METAL => "metal", KG_BE_CUDA => "cuda", KG_BE_D3D12 => "d3d12", _ => "?" };
+}
+fn kg_kind_name(k: int) -> *u8 {
+    return match (k) { KG_DEV_CPU => "cpu", KG_DEV_INTEGRATED => "integrated gpu", KG_DEV_DISCRETE => "discrete gpu", KG_DEV_VIRTUAL => "virtual gpu", _ => "other" };
+}
+
+fn kg_score(d: *KgDevice) -> int {
+    var s = 0;
+    if (d->kind == KG_DEV_DISCRETE) { s = 100; }
+    else if (d->kind == KG_DEV_INTEGRATED) { s = 70; }
+    else if (d->kind == KG_DEV_VIRTUAL) { s = 40; }
+    else if (d->kind == KG_DEV_OTHER) { s = 30; }
+    else { s = 20; }
+    if (d->backend == KG_BE_CPU) { return 1; }
+    if (d->backend == KG_BE_D3D12 && d->vendor == 0xE) { return 2; }
+    if (d->backend == KG_BE_CUDA && d->vendor == 0xE) { return 2; }          // the PTX emulator never wins the default choice
+    if (d->backend == KG_BE_CUDA) { return s + 6; }                         // on an NVIDIA GPU CUDA beats Vulkan and OpenCL
+    if (d->backend == KG_BE_METAL) { s = s + 5; }
+    else if (d->backend == KG_BE_VULKAN) { s = s + 4; }
+    else if (d->backend == KG_BE_OPENCL) { s = s + 3; }
+    return s;
+}
+
+/// Find every device on this machine (once).  Returns the number of devices; device 0 is always the CPU interpreter.
+fn kg_init() -> int {
+    if (kg_inited != 0) { return kg_ndev; }
+    kg_inited = 1;
+    if (kg_env_flag("KGPU_VERBOSE")) { kg_verbose = 1; }
+    kg_backends[KG_BE_CPU] = kg_cpu_backend() as int;
+    kg_backends[KG_BE_OPENCL] = kg_cl_backend() as int;
+    kg_backends[KG_BE_CUDA] = kg_cuda_backend() as int;
+    kg_backends[KG_BE_D3D12] = kg_d3d12_backend() as int;
+#ifdef KG_WITH_VULKAN
+    kg_backends[KG_BE_VULKAN] = kg_vk_backend() as int;
+#endif
+#ifdef KG_WITH_METAL
+    kg_backends[KG_BE_METAL] = kg_mtl_backend() as int;
+#endif
+    let c = kg_dev_add(KG_BE_CPU);
+    cpu_fill_device(c);
+    let order = KG_NBACKENDS;
+    for (b in KG_BE_VULKAN..order) {
+        if (kg_backends[b] == 0) { continue; }
+        if (kg_env_flag("KGPU_NO_ACCEL")) { continue; }
+        let before = kg_ndev;
+        kg_backend(b)->enumerate();
+        for (i in before..kg_ndev) { kg_devs[i].score = kg_score(&kg_devs[i]); }
+    }
+    c->score = 1;
+    return kg_ndev;
+}
+
+fn kg_device_count() -> int { kg_init(); return kg_ndev; }
+fn kg_device(i: int) -> *KgDevice { kg_init(); if (i < 0 || i >= kg_ndev) { return null; } return &kg_devs[i]; }
+fn kg_device_name(i: int) -> *u8 { let d = kg_device(i); return d == null ? "" : &d->name[0]; }
+
+/// index of the best device (highest score), optionally limited to one backend (0 = any)
+fn kg_best_device(backend: int) -> int {
+    kg_init();
+    var best = -1;
+    var bs = -1;
+    for (i in 0..kg_ndev) {
+        let d = &kg_devs[i];
+        if (backend != 0 && d->backend != backend) { continue; }
+        if (d->score > bs) { bs = d->score; best = i; }
+    }
+    return best;
+}
+
+fn kg_open(index: int) -> *KgCtx {
+    kg_init();
+    if (index < 0 || index >= kg_ndev) { kg_set_error("kgpu: no such device"); return null; }
+    let d = &kg_devs[index];
+    let c = alloc(sizeof(KgCtx)) as *KgCtx;
+    c->dev = d; c->be = kg_backend(d->backend);
+    if (c->be == null || c->be->open(c) != 0) { free(c as *u8); return null; }
+    if (kg_env_flag("KGPU_PROFILE")) { c->prof = 1; }
+    return c;
+}
+
+/// the best device available, honouring KGPU_BACKEND (cpu | vulkan | opencl | metal | cuda | d3d12) and KGPU_DEVICE (an index)
+fn kg_open_best() -> *KgCtx {
+    kg_init();
+    let dv = kg_getenv("KGPU_DEVICE");
+    if (dv != null && dv[0] >= '0' && dv[0] <= '9') { return kg_open(atoi(dv)); }
+    let bv = kg_getenv("KGPU_BACKEND");
+    if (bv != null && bv[0] != 0) {
+        for (b in KG_BE_CPU..KG_NBACKENDS) { if (strcasecmp(bv, kg_backend_name(b)) == 0) { return kg_open(kg_best_device(b)); } }
+    }
+    return kg_open(kg_best_device(0));
+}
+fn kg_open_backend(backend: int) -> *KgCtx {
+    let i = kg_best_device(backend);
+    if (i < 0) { kg_set_error("kgpu: that backend has no device on this machine"); return null; }
+    return kg_open(i);
+}
+fn kg_open_cpu() -> *KgCtx { return kg_open(0); }
+
+fn kg_sync(ctx: *KgCtx) -> int {
+    let t0 = kg_now();
+    ctx->syncs++;
+    let r = ctx->be->sync(ctx);
+    ctx->t_wait = ctx->t_wait + (kg_now() - t0);
+    return r;
+}
+
+fn kg_close(ctx: *KgCtx) {
+    if (ctx == null) { return; }
+    kg_sync(ctx);
+    kg_trim(ctx);
+    for (i in 0..ctx->n_kc) {
+        let k = ctx->kc_ptr[i] as *KgKernel;
+        ctx->be->kernel_free(ctx, k);
+        if (k->own_prog != 0) { kb_free(k->prog); }
+        free(k as *u8);
+    }
+    if (ctx->kc_hash != null) { free(ctx->kc_hash as *u8); free(ctx->kc_ptr as *u8); }
+    ctx->be->close(ctx);
+    free(ctx as *u8);
+}
+
+// ---- buffers
+fn kg_buffer(ctx: *KgCtx, bytes: int) -> *KgBuf {
+    if (bytes < 0) { kg_set_error("kgpu: negative buffer size"); return null; }
+    let b = alloc(sizeof(KgBuf)) as *KgBuf;
+    b->ctx = ctx; b->bytes = (bytes + 3) & ~3;
+    if (b->bytes < 16) { b->bytes = 16; }
+    if (ctx->be->buf_new(ctx, b) != 0) { free(b as *u8); return null; }
+    b->live = 1; ctx->n_bufs++;
+    return b;
+}
+fn kg_buffer_free(b: *KgBuf) {
+    if (b == null || b->live == 0) { return; }
+    b->ctx->be->buf_free(b->ctx, b);
+    b->live = 0; b->ctx->n_bufs--;
+    free(b as *u8);
+}
+fn kg_write(b: *KgBuf, off: int, src: *u8, n: int) -> int {
+    if (off < 0 || n < 0 || off + n > b->bytes) { kg_set_error("kgpu: write outside the buffer"); return -1; }
+    b->ctx->bytes_up = b->ctx->bytes_up + n;
+    return b->ctx->be->buf_write(b->ctx, b, off, src, n);
+}
+fn kg_read(b: *KgBuf, off: int, dst: *u8, n: int) -> int {
+    if (off < 0 || n < 0 || off + n > b->bytes) { kg_set_error("kgpu: read outside the buffer"); return -1; }
+    b->ctx->bytes_down = b->ctx->bytes_down + n;
+    return b->ctx->be->buf_read(b->ctx, b, off, dst, n);
+}
+fn kg_copy(dst: *KgBuf, doff: int, src: *KgBuf, soff: int, n: int) -> int {
+    if (dst->ctx != src->ctx) { kg_set_error("kgpu: buffers of different devices"); return -1; }
+    if (doff < 0 || soff < 0 || n < 0 || doff + n > dst->bytes || soff + n > src->bytes) { kg_set_error("kgpu: copy outside a buffer"); return -1; }
+    return dst->ctx->be->buf_copy(dst->ctx, dst, doff, src, soff, n);
+}
+fn kg_zero(b: *KgBuf) -> int { return b->ctx->be->buf_zero(b->ctx, b, 0, b->bytes); }
+fn kg_zero_range(b: *KgBuf, off: int, n: int) -> int {
+    if (off < 0 || n < 0 || off + n > b->bytes) { kg_set_error("kgpu: zero outside the buffer"); return -1; }
+    return b->ctx->be->buf_zero(b->ctx, b, off, n);
+}
+/// a buffer holding `n` 32-bit elements copied from `data`
+fn kg_buffer_from(ctx: *KgCtx, data: *u8, n: int) -> *KgBuf {
+    let b = kg_buffer(ctx, n * 4);
+    if (b != null && n > 0) { kg_write(b, 0, data, n * 4); }
+    return b;
+}
+fn kg_elems(b: *KgBuf) -> int { return b->bytes / 4; }
+
+// ---- kernels
+/// Compile `p` for this context.  Kernels are cached per context: asking again for an identical program returns the same kernel,
+/// and the kernel keeps its own copy of the program, so `p` may be freed afterwards.
+fn kg_kernel(ctx: *KgCtx, p: *KgProg) -> *KgKernel {
+    if (kb_finish(p) != 0) { return null; }
+    for (i in 0..ctx->n_kc) {
+        if (ctx->kc_hash[i] == p->hash) {
+            let c = ctx->kc_ptr[i] as *KgKernel;
+            if (c->prog == p || kb_equal(c->prog, p)) { return c; }
+        }
+    }
+    let d = ctx->dev;
+    if (p->lx * p->ly * p->lz > d->max_invocations) { kg_set_error("kgpu: the work-group is larger than this device allows"); return null; }
+    if (p->lx > d->max_size[0] || p->ly > d->max_size[1] || p->lz > d->max_size[2]) { kg_set_error("kgpu: a work-group dimension is larger than this device allows"); return null; }
+    var shb = 0;
+    for (i in 0..p->nsh) { shb = shb + p->sh_len[i] * 4; }
+    if (shb > d->shared_bytes) { kg_set_error("kgpu: the kernel needs more shared memory than this device has"); return null; }
+    let k = alloc(sizeof(KgKernel)) as *KgKernel;
+    k->ctx = ctx; k->prog = kb_clone(p); k->own_prog = 1;
+    if (ctx->be->kernel_new(ctx, k) != 0) { kb_free(k->prog); free(k as *u8); return null; }
+    if (ctx->n_kc >= ctx->kc_cap) {
+        let nc = ctx->kc_cap == 0 ? 64 : ctx->kc_cap * 2;
+        let nh = alloc(nc * 8) as *int; let np = alloc(nc * 8) as *int;
+        if (ctx->n_kc > 0) { memcpy(nh as *u8, ctx->kc_hash as *u8, ctx->n_kc * 8); memcpy(np as *u8, ctx->kc_ptr as *u8, ctx->n_kc * 8); }
+        if (ctx->kc_hash != null) { free(ctx->kc_hash as *u8); free(ctx->kc_ptr as *u8); }
+        ctx->kc_hash = nh; ctx->kc_ptr = np; ctx->kc_cap = nc;
+    }
+    ctx->kc_hash[ctx->n_kc] = p->hash; ctx->kc_ptr[ctx->n_kc] = k as int; ctx->n_kc++;
+    ctx->n_kernels++;
+    return k;
+}
+
+/// Run `k` on gx*gy*gz work-groups.  Asynchronous on GPU devices: kg_sync / kg_read wait for it.
+fn kg_launch(ctx: *KgCtx, k: *KgKernel, a: *KgArgs, gx: int, gy: int, gz: int) -> int {
+    if (k == null) { kg_set_error("kgpu: launch of a null kernel"); return -1; }
+    let p = k->prog;
+    if (k->ctx != ctx) { kg_set_error("kgpu: the kernel belongs to another context"); return -1; }
+    if (a->nb != p->nbuf) { kg_set_error("kgpu: wrong number of buffer arguments"); return -1; }
+    if (a->ns != p->nsc) { kg_set_error("kgpu: wrong number of scalar arguments"); return -1; }
+    for (i in 0..p->nsc) { if (a->sc_ty[i] != p->sc_ty[i]) { kg_set_error("kgpu: a scalar argument has the wrong type"); return -1; } }
+    for (i in 0..p->nbuf) {
+        let b = a->bufs[i] as *KgBuf;
+        if (b == null || b->live == 0 || b->ctx != ctx) { kg_set_error("kgpu: a buffer argument is null, freed or from another device"); return -1; }
+    }
+    if (gx < 1 || gy < 1 || gz < 1) { return 0; }
+    let d = ctx->dev;
+    if (gx > d->max_groups[0] || gy > d->max_groups[1] || gz > d->max_groups[2]) { kg_set_error("kgpu: too many work-groups for this device"); return -1; }
+    let t0 = kg_now();
+    let r = ctx->be->launch(ctx, k, a, gx, gy, gz);
+    if (ctx->prof != 0 && r == 0) {                       // profiling: wait for every launch so its time is its own
+        ctx->be->sync(ctx);
+        let dt = kg_now() - t0;
+        k->t_total = k->t_total + dt;
+        if (dt > k->t_max) { k->t_max = dt; }
+    }
+    ctx->t_launch = ctx->t_launch + (kg_now() - t0);
+    ctx->launches++; k->launches++;
+    return r;
+}
+
+/// launch `groups` work-groups as a (possibly folded) 2D grid; kernels read their position with kb_gid_linear / kb_group_linear
+fn kg_launch_groups(ctx: *KgCtx, k: *KgKernel, a: *KgArgs, groups: int) -> int {
+    let d = ctx->dev;
+    var gx = groups;
+    if (gx > d->max_groups[0]) { gx = d->max_groups[0]; }
+    if (gx < 1) { return 0; }
+    let gy = kg_cdiv(groups, gx);
+    return kg_launch(ctx, k, a, gx, gy, 1);
+}
+/// one-dimensional launch over `n` invocations: the kernel must use kb_gid_linear and guard `gid < n`
+fn kg_launch_1d(ctx: *KgCtx, k: *KgKernel, a: *KgArgs, n: int) -> int {
+    return kg_launch_groups(ctx, k, a, kg_cdiv(n, k->prog->lx));
+}
+
+fn kg_describe(ctx: *KgCtx) -> *u8 {
+    let s = kg_sb_new();
+    let d = ctx->dev;
+    kg_sb_s(s, kg_backend_name(d->backend)); kg_sb_s(s, ": "); kg_sb_s(s, &d->name[0]); kg_sb_s(s, " ("); kg_sb_s(s, kg_kind_name(d->kind));
+    kg_sb_s(s, ", max group "); kg_sb_i(s, d->max_invocations); kg_sb_s(s, ", shared "); kg_sb_i(s, d->shared_bytes / 1024); kg_sb_s(s, " KiB)");
+    return kg_sb_str(s);
+}
+
+// ---- temporary buffers: a pool of power-of-two buffers per context
+// Operations that need scratch memory (reductions, scans, sorts, ...) take it from the pool instead of creating and destroying a
+// device buffer per call.  Contents of a pooled buffer are undefined (kg_tmp_zeroed clears them); releasing a buffer that
+// work is still queued on is safe, because launches on a device are ordered.
+const KG_POOL_MAX = 96;
+const KG_POOL_BYTES = 268435456;
+
+fn kg_tmp(ctx: *KgCtx, bytes: int) -> *KgBuf {
+    var cls = 256;
+    while (cls < bytes) { cls = cls * 2; }
+    for (i in 0..ctx->pool_n) {
+        let b = ctx->pool[i] as *KgBuf;
+        if (b->bytes == cls) {
+            ctx->pool_n--;
+            ctx->pool[i] = ctx->pool[ctx->pool_n];
+            ctx->pool_bytes = ctx->pool_bytes - cls;
+            ctx->pool_hits++;
+            return b;
+        }
+    }
+    ctx->pool_misses++;
+    return kg_buffer(ctx, cls);
+}
+fn kg_tmp_zeroed(ctx: *KgCtx, bytes: int) -> *KgBuf {
+    let b = kg_tmp(ctx, bytes);
+    if (b != null) { kg_zero_range(b, 0, (bytes + 3) & ~3); }
+    return b;
+}
+fn kg_tmp_release(b: *KgBuf) {
+    if (b == null) { return; }
+    let ctx = b->ctx;
+    if (ctx->pool_n >= KG_POOL_MAX || ctx->pool_bytes + b->bytes > KG_POOL_BYTES) { kg_buffer_free(b); return; }
+    ctx->pool[ctx->pool_n] = b as int; ctx->pool_n++; ctx->pool_bytes = ctx->pool_bytes + b->bytes;
+}
+/// give every pooled buffer back to the device
+fn kg_trim(ctx: *KgCtx) {
+    for (i in 0..ctx->pool_n) { kg_buffer_free(ctx->pool[i] as *KgBuf); }
+    ctx->pool_n = 0; ctx->pool_bytes = 0;
+}
+
+// ---- measuring
+/// wait for the device and return the time: `let t = kg_timer(ctx); ...launches...; let seconds = kg_timer_end(ctx, t);`
+fn kg_timer(ctx: *KgCtx) -> float { kg_sync(ctx); return kg_now(); }
+fn kg_timer_end(ctx: *KgCtx, t0: float) -> float { kg_sync(ctx); return kg_now() - t0; }
+/// per-kernel timing: with profiling on, every launch waits for the device so that its time is its own (KGPU_PROFILE=1 does it at open)
+fn kg_profile(ctx: *KgCtx, on: int) { kg_sync(ctx); ctx->prof = on; }
+fn kg_profile_reset(ctx: *KgCtx) { for (i in 0..ctx->n_kc) { let k = ctx->kc_ptr[i] as *KgKernel; k->t_total = 0.0; k->t_max = 0.0; k->launches = 0; } }
+/// a table of the kernels of this context ordered by total time (only meaningful with profiling on)
+fn kg_profile_report(ctx: *KgCtx) -> *u8 {
+    let s = kg_sb_new();
+    let n = ctx->n_kc;
+    let used = alloc((n + 1) * 8) as *int;
+    kg_sb_s(s, "kernel                         launches   total ms     avg ms     max ms\n");
+    for (r in 0..n) {
+        var best = -1;
+        for (i in 0..n) {
+            if (used[i] != 0) { continue; }
+            if (best < 0 || (ctx->kc_ptr[i] as *KgKernel)->t_total > (ctx->kc_ptr[best] as *KgKernel)->t_total) { best = i; }
+        }
+        if (best < 0) { break; }
+        used[best] = 1;
+        let k = ctx->kc_ptr[best] as *KgKernel;
+        if (k->launches == 0) { continue; }
+        let nm = k->prog->name;
+        kg_sb_s(s, nm);
+        for (i in strlen(nm)..30) { kg_sb_c(s, ' '); }
+        kg_sb_c(s, ' ');
+        kg_sb_s(s, kg_fixed(k->launches as float, 0, 9)); kg_sb_s(s, kg_fixed(k->t_total * 1000.0, 3, 12));
+        kg_sb_s(s, kg_fixed(k->t_total * 1000.0 / k->launches, 3, 11)); kg_sb_s(s, kg_fixed(k->t_max * 1000.0, 3, 11));
+        kg_sb_c(s, '\n');
+    }
+    free(used as *u8);
+    return kg_sb_str(s);
+}
+/// counters of a context as one line of text
+fn kg_stats(ctx: *KgCtx) -> *u8 {
+    let s = kg_sb_new();
+    kg_sb_i(s, ctx->launches); kg_sb_s(s, " launches, "); kg_sb_i(s, ctx->syncs); kg_sb_s(s, " syncs, ");
+    kg_sb_i(s, ctx->n_kernels); kg_sb_s(s, " kernels, "); kg_sb_i(s, ctx->n_bufs); kg_sb_s(s, " buffers, ");
+    kg_sb_i(s, ctx->bytes_up / 1024); kg_sb_s(s, " KiB up, "); kg_sb_i(s, ctx->bytes_down / 1024); kg_sb_s(s, " KiB down, pool ");
+    kg_sb_i(s, ctx->pool_hits); kg_sb_s(s, " hits / "); kg_sb_i(s, ctx->pool_misses); kg_sb_s(s, " misses");
+    return kg_sb_str(s);
+}
+
+// ---- host convenience
+/// a new host block holding the first `bytes` bytes of the buffer (free it with free())
+fn kg_to_host(b: *KgBuf, bytes: int) -> *u8 {
+    let h = alloc(bytes + 4);
+    if (kg_read(b, 0, h, bytes) != 0) { free(h); return null; }
+    return h;
+}
+/// a new buffer with the same contents
+fn kg_buffer_dup(b: *KgBuf) -> *KgBuf {
+    let c = kg_buffer(b->ctx, b->bytes);
+    if (c != null) { kg_copy(c, 0, b, 0, b->bytes); }
+    return c;
+}

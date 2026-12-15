@@ -1,0 +1,193 @@
+// Differential test: the CPU interpreter is the reference; every GPU device must agree with it on every KGIR operation.
+import "common.kc";
+
+const N = 1000;
+
+fn build_int() -> *KgProg {
+    let p = kb_new("t_int");
+    kb_local_size(p, 64, 1, 1);
+    let A = kb_buf(p, KT_I32, 1); let B = kb_buf(p, KT_I32, 1); let O = kb_buf(p, KT_I32, 0); let n = kb_scalar(p, KT_U32);
+    let i = kb_gid(p, 0);
+    kb_return_if(p, kb_ge(p, i, n));
+    let a = kb_load(p, A, i); let b = kb_load(p, B, i);
+    let b1 = kb_or(p, b, kb_i32(p, 1));
+    let sh = kb_and(p, b, kb_i32(p, 7));
+    let ua = kb_cast(p, KT_U32, a);
+    let slot = kb_var(p, kb_u32(p, 0));
+    // helper: out[slot*n + i] = v
+    let res = alloc(32 * 8) as *int;
+    res[0] = kb_add(p, a, b); res[1] = kb_sub(p, a, b); res[2] = kb_mul(p, a, b); res[3] = kb_div(p, a, b1); res[4] = kb_rem(p, a, b1);
+    res[5] = kb_and(p, a, b); res[6] = kb_or(p, a, b); res[7] = kb_xor(p, a, b); res[8] = kb_shl(p, a, sh); res[9] = kb_shr(p, a, sh);
+    res[10] = kb_min(p, a, b); res[11] = kb_max(p, a, b); res[12] = kb_neg(p, a); res[13] = kb_not(p, a); res[14] = kb_abs(p, a);
+    res[15] = kb_cast(p, KT_I32, kb_shr(p, ua, kb_u32(p, 3)));
+    res[16] = kb_select(p, kb_lt(p, a, b), a, b);
+    res[17] = kb_cast(p, KT_I32, kb_land(p, kb_lt(p, a, b), kb_ne(p, a, kb_i32(p, 0))));
+    res[18] = kb_cast(p, KT_I32, kb_mul(p, kb_cast(p, KT_F32, a), kb_f32(p, 0.5)));
+    res[19] = kb_cast(p, KT_I32, kb_lor(p, kb_eq(p, a, b), kb_ge(p, a, b)));
+    res[20] = kb_cast(p, KT_I32, kb_cast(p, KT_BOOL, a));
+    res[21] = kb_cast(p, KT_I32, kb_div(p, ua, kb_cast(p, KT_U32, b1)));
+    for (k in 0..22) { kb_store(p, O, kb_add(p, kb_mul(p, kb_u32(p, k), n), i), res[k]); }
+    // a loop with an accumulator (sum of 0..9) and an if/else
+    let acc = kb_var(p, kb_i32(p, 0));
+    let j = kb_for_begin(p, kb_i32(p, 0), kb_i32(p, 10));
+    kb_if(p, kb_eq(p, kb_and(p, kb_get(p, j), kb_i32(p, 1)), kb_i32(p, 0)));
+    kb_set(p, acc, kb_add(p, kb_get(p, acc), kb_get(p, j)));
+    kb_else(p);
+    kb_set(p, acc, kb_sub(p, kb_get(p, acc), kb_i32(p, 1)));
+    kb_endif(p);
+    kb_for_end(p, j, kb_i32(p, 1));
+    kb_store(p, O, kb_add(p, kb_mul(p, kb_u32(p, 22), n), i), kb_add(p, kb_get(p, acc), a));
+    kb_finish(p);
+    return p;
+}
+
+fn build_float() -> *KgProg {
+    let p = kb_new("t_float");
+    kb_local_size(p, 64, 1, 1);
+    let A = kb_buf(p, KT_F32, 1); let O = kb_buf(p, KT_F32, 0); let n = kb_scalar(p, KT_U32);
+    let i = kb_gid(p, 0);
+    kb_return_if(p, kb_ge(p, i, n));
+    let x = kb_load(p, A, i);
+    let f = kb_f32(p, 1.0);
+    let res = alloc(40 * 8) as *int;
+    res[0] = kb_sqrt(p, x); res[1] = kb_rsqrt(p, x); res[2] = kb_sin(p, x); res[3] = kb_cos(p, x);
+    res[4] = kb_tan(p, kb_mul(p, x, kb_f32(p, 0.3))); res[5] = kb_exp(p, kb_mul(p, x, kb_f32(p, 0.5))); res[6] = kb_log(p, x);
+    res[7] = kb_exp2(p, x); res[8] = kb_log2(p, x);
+    res[9] = kb_floor(p, kb_sub(p, kb_mul(p, x, kb_f32(p, 3.3)), kb_f32(p, 5.0)));
+    res[10] = kb_ceil(p, kb_sub(p, kb_mul(p, x, kb_f32(p, 3.3)), kb_f32(p, 5.0)));
+    res[11] = kb_trunc(p, kb_sub(p, kb_mul(p, x, kb_f32(p, 3.3)), kb_f32(p, 5.0)));
+    res[12] = kb_tanh(p, x);
+    res[13] = kb_asin(p, kb_mul(p, x, kb_f32(p, 0.2))); res[14] = kb_acos(p, kb_mul(p, x, kb_f32(p, 0.2))); res[15] = kb_atan(p, x);
+    res[16] = kb_pow(p, x, kb_f32(p, 1.5)); res[17] = kb_atan2(p, x, kb_f32(p, 2.0)); res[18] = kb_fma(p, x, x, f);
+    res[19] = kb_abs(p, kb_sub(p, x, kb_f32(p, 2.0))); res[20] = kb_neg(p, x);
+    res[21] = kb_min(p, x, kb_f32(p, 2.0)); res[22] = kb_max(p, x, kb_f32(p, 2.0)); res[23] = kb_rem(p, x, kb_f32(p, 1.3));
+    res[24] = kb_cast(p, KT_F32, kb_cast(p, KT_I32, kb_mul(p, x, kb_f32(p, 7.0))));
+    res[25] = kb_div(p, f, x);
+    res[26] = kb_select(p, kb_gt(p, x, kb_f32(p, 2.0)), x, kb_neg(p, x));
+    res[27] = kb_cast(p, KT_F32, kb_cast(p, KT_BOOL, kb_sub(p, x, kb_f32(p, 2.0))));
+    for (k in 0..28) { kb_store(p, O, kb_add(p, kb_mul(p, kb_u32(p, k), n), i), res[k]); }
+    kb_finish(p);
+    return p;
+}
+
+fn build_atomics() -> *KgProg {
+    let p = kb_new("t_atomic");
+    kb_local_size(p, 32, 1, 1);
+    let D = kb_buf(p, KT_I32, 0); let n = kb_scalar(p, KT_U32);
+    let i = kb_gid(p, 0);
+    kb_return_if(p, kb_ge(p, i, n));
+    let ii = kb_cast(p, KT_I32, i);
+    kb_atomic_add(p, D, kb_u32(p, 0), kb_i32(p, 1));
+    kb_atomic_max(p, D, kb_u32(p, 1), ii);
+    kb_atomic_min(p, D, kb_u32(p, 2), ii);
+    kb_atomic_or(p, D, kb_u32(p, 3), kb_shl(p, kb_i32(p, 1), kb_and(p, ii, kb_i32(p, 15))));
+    kb_atomic_xor(p, D, kb_u32(p, 4), kb_i32(p, 3));
+    kb_atomic_and(p, D, kb_u32(p, 5), kb_not(p, kb_shl(p, kb_i32(p, 1), kb_and(p, ii, kb_i32(p, 7)))));
+    kb_atomic_xchg(p, D, kb_u32(p, 6), ii);
+    // a compare-and-swap increment loop
+    kb_loop(p);
+    let old = kb_load(p, D, kb_u32(p, 7));
+    let got = kb_atomic_cas(p, D, kb_u32(p, 7), old, kb_add(p, old, kb_i32(p, 1)));
+    kb_break_if(p, kb_eq(p, got, old));
+    kb_endloop(p);
+    kb_finish(p);
+    return p;
+}
+
+fn build_grid() -> *KgProg {
+    let p = kb_new("t_grid");
+    kb_local_size(p, 4, 4, 2);
+    let O = kb_buf(p, KT_U32, 0);
+    let gx = kb_gid(p, 0); let gy = kb_gid(p, 1); let gz = kb_gid(p, 2);
+    let w = kb_gsize(p, 0); let h = kb_gsize(p, 1);
+    let lin = kb_add(p, kb_add(p, gx, kb_mul(p, gy, w)), kb_mul(p, gz, kb_mul(p, w, h)));
+    // pack: group x/y/z (4 bits each), local x/y/z (4 bits each), ngroups.x (4 bits)
+    var v = kb_shl(p, kb_group(p, 0), kb_u32(p, 0));
+    v = kb_or(p, v, kb_shl(p, kb_group(p, 1), kb_u32(p, 4)));
+    v = kb_or(p, v, kb_shl(p, kb_group(p, 2), kb_u32(p, 8)));
+    v = kb_or(p, v, kb_shl(p, kb_lid(p, 0), kb_u32(p, 12)));
+    v = kb_or(p, v, kb_shl(p, kb_lid(p, 1), kb_u32(p, 16)));
+    v = kb_or(p, v, kb_shl(p, kb_lid(p, 2), kb_u32(p, 20)));
+    v = kb_or(p, v, kb_shl(p, kb_ngroups(p, 0), kb_u32(p, 24)));
+    kb_store(p, O, lin, v);
+    kb_finish(p);
+    return p;
+}
+
+fn launch(ctx: *KgCtx, p: *KgProg, a: *KgArgs, gx: int, gy: int, gz: int) -> bool {
+    let k = kg_kernel(ctx, p);
+    if (k == null) { return false; }
+    return kg_launch(ctx, k, a, gx, gy, gz) == 0 && kg_sync(ctx) == 0;
+}
+
+fn main() -> int {
+    let nd = kg_device_count();
+    let hA = alloc(N * 4) as *i32; let hB = alloc(N * 4) as *i32; let hF = alloc(N * 4) as *f32;
+    for (i in 0..N) { hA[i] = (t_rand() % 2001) - 1000; hB[i] = (t_rand() % 101) - 50; hF[i] = 0.1 + t_rf() * 3.9; }
+    hA[0] = 0; hB[0] = 0; hA[1] = -1; hB[1] = -7;
+    let pi = build_int(); let pf = build_float(); let pa = build_atomics(); let pg = build_grid();
+    // reference results (device 0 is the CPU interpreter)
+    let refI = alloc(23 * N * 4) as *i32; let refF = alloc(28 * N * 4) as *f32; let refA = alloc(8 * 4) as *i32; let refG = alloc(4 * 4 * 2 * 3 * 2 * 2 * 4 + 64) as *u32;
+    var dev = 0;
+    while (dev < nd) {
+        let ctx = kg_open(dev);
+        if (ctx == null) { t_check("open device", false); dev++; continue; }
+        println("==", kg_describe(ctx));
+        let isref = dev == 0;
+        // ---- integer ops
+        let bA = kg_buffer_from(ctx, hA as *u8, N); let bB = kg_buffer_from(ctx, hB as *u8, N); let bO = kg_buffer(ctx, 23 * N * 4);
+        var a = kg_args(); kg_arg_buf(a, bA); kg_arg_buf(a, bB); kg_arg_buf(a, bO); kg_arg_u32(a, N);
+        var ok = launch(ctx, pi, a, kg_cdiv(N, 64), 1, 1);
+        let gotI = alloc(23 * N * 4) as *i32; kg_read(bO, 0, gotI as *u8, 23 * N * 4);
+        if (isref) { memcpy(refI as *u8, gotI as *u8, 23 * N * 4); t_check("integer ops ran", ok); }
+        else {
+            var bad = 0; var first = -1;
+            for (k in 0..23 * N) { if (gotI[k] != refI[k]) { bad++; if (first < 0) { first = k; } } }
+            if (bad != 0) { println("    first mismatch: op", first / N, "elem", first % N, "got", gotI[first], "want", refI[first], "(a,b)=", hA[first % N], hB[first % N]); }
+            t_check("integer ops match the reference", ok && bad == 0);
+        }
+        // ---- float ops
+        let bF = kg_buffer_from(ctx, hF as *u8, N); let bFO = kg_buffer(ctx, 28 * N * 4);
+        a = kg_args(); kg_arg_buf(a, bF); kg_arg_buf(a, bFO); kg_arg_u32(a, N);
+        ok = launch(ctx, pf, a, kg_cdiv(N, 64), 1, 1);
+        let gotF = alloc(28 * N * 4) as *f32; kg_read(bFO, 0, gotF as *u8, 28 * N * 4);
+        if (isref) { memcpy(refF as *u8, gotF as *u8, 28 * N * 4); t_check("float ops ran", ok); }
+        else {
+            var bad = 0; var first = -1;
+            for (k in 0..28 * N) { if (!t_near(gotF[k], refF[k], 2e-3)) { bad++; if (first < 0) { first = k; } } }
+            if (bad != 0) { println("    first mismatch: op", first / N, "elem", first % N, "got", gotF[first], "want", refF[first], "x=", hF[first % N]); }
+            t_check("float ops match the reference (2e-3)", ok && bad == 0);
+        }
+        // ---- atomics
+        let bD = kg_buffer(ctx, 8 * 4);
+        let init = alloc(32) as *i32; init[0] = 0; init[1] = -1; init[2] = 1000000; init[3] = 0; init[4] = 0; init[5] = -1; init[6] = 0; init[7] = 0;
+        kg_write(bD, 0, init as *u8, 32);
+        a = kg_args(); kg_arg_buf(a, bD); kg_arg_u32(a, 300);
+        ok = launch(ctx, pa, a, kg_cdiv(300, 32), 1, 1);
+        let gotA = alloc(32) as *i32; kg_read(bD, 0, gotA as *u8, 32);
+        t_check("atomic add counts every invocation", ok && gotA[0] == 300);
+        t_check("atomic max / min", gotA[1] == 299 && gotA[2] == 0);
+        t_check("atomic or sets 16 bits", gotA[3] == 0xFFFF);
+        t_check("atomic xor (300 times 3 = 3)", gotA[4] == 0);
+        t_check("atomic and clears the low 8 bits", gotA[5] == (-1 & ~255));
+        t_check("atomic xchg stores some invocation", gotA[6] >= 0 && gotA[6] < 300);
+        t_check("compare-and-swap loop reaches 300", gotA[7] == 300);
+        // ---- 3D grid: ids
+        let bG = kg_buffer(ctx, 3 * 4 * 2 * 4 * 2 * 4 * 4 * 2 * 4 * 2);
+        a = kg_args(); kg_arg_buf(a, bG);
+        ok = launch(ctx, pg, a, 3, 2, 2);
+        let total = 12 * 8 * 4;
+        let gotG = alloc(total * 4) as *u32; kg_read(bG, 0, gotG as *u8, total * 4);
+        var badg = 0;
+        for (z in 0..4) { for (y in 0..8) { for (x in 0..12) {
+            let v = gotG[x + y * 12 + z * 96];
+            let want = (x / 4) | ((y / 4) << 4) | ((z / 2) << 8) | ((x % 4) << 12) | ((y % 4) << 16) | ((z % 2) << 20) | (3 << 24);
+            if (v != want) { badg++; }
+        } } }
+        t_check("3D work-group / local / group-count ids", ok && badg == 0);
+        if (ctx->oob != 0) { t_check("no out-of-range accesses", false); }
+        kg_close(ctx);
+        dev++;
+    }
+    return t_done();
+}

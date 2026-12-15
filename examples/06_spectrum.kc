@@ -1,0 +1,25 @@
+// FFT: find the frequencies of a noisy two-tone signal on the GPU (FFT, magnitude, argmax).
+import "../kgpu.kc";
+
+fn main() -> int {
+    let ctx = kg_open_best();
+    let n = 4096;
+    let h = alloc(n * 8) as *f32;
+    for (i in 0..n) {
+        let t = i as float / n as float;
+        h[2 * i] = sin(6.283185307179586 * 50.0 * t) + 0.5 * sin(6.283185307179586 * 200.0 * t) + 0.2 * (((i * 7919) % 101) as float / 100.0 - 0.5);
+        h[2 * i + 1] = 0.0;
+    }
+    let x = kg_buffer_from(ctx, h as *u8, 2 * n); let y = kg_buffer(ctx, n * 8); let mag = kg_buffer(ctx, n * 4);
+    kg_fft_f32(ctx, y, x, n, 1, 0);
+    let c = kg_to_host(y, n * 8) as *f32;
+    let m = alloc(n * 4) as *f32;
+    for (i in 0..n / 2) { m[i] = sqrt(c[2 * i] * c[2 * i] + c[2 * i + 1] * c[2 * i + 1]); }
+    kg_write(mag, 0, m as *u8, n * 2);
+    let first = kg_argmax_f32(ctx, mag, n / 2);
+    m[first] = 0.0; kg_write(mag, 0, m as *u8, n * 2);
+    let second = kg_argmax_f32(ctx, mag, n / 2);
+    println(f"strongest tones at bins {first} and {second} (expected 50 and 200) on {kg_describe(ctx)}");
+    kg_close(ctx);
+    return (first == 50 && second == 200) ? 0 : 1;
+}

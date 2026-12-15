@@ -1,0 +1,50 @@
+// 02_mandelbrot -- a 2D kernel with a loop, writing a PGM image.
+//   kcs run examples/02_mandelbrot.kc          (writes mandelbrot.pgm)
+import "kgpu.kc";
+
+fn main() -> int {
+    let W = 640; let H = 400; let MAXIT = 200;
+    let p = kb_new("mandelbrot");
+    kb_local_size(p, 16, 16, 1);
+    let out = kb_buf(p, KT_U32, 0);
+    let w = kb_scalar(p, KT_U32); let h = kb_scalar(p, KT_U32); let maxit = kb_scalar(p, KT_U32);
+    let px = kb_gid(p, 0); let py = kb_gid(p, 1);
+    kb_return_if(p, kb_lor(p, kb_ge(p, px, w), kb_ge(p, py, h)));
+    let cx = kb_add(p, kb_mul(p, kb_div(p, kb_cast(p, KT_F32, px), kb_cast(p, KT_F32, w)), kb_f32(p, 3.5)), kb_f32(p, -2.5));
+    let cy = kb_add(p, kb_mul(p, kb_div(p, kb_cast(p, KT_F32, py), kb_cast(p, KT_F32, h)), kb_f32(p, 2.0)), kb_f32(p, -1.0));
+    let zx = kb_var(p, kb_f32(p, 0.0)); let zy = kb_var(p, kb_f32(p, 0.0));
+    let it = kb_var(p, kb_u32(p, 0));
+    kb_loop(p);
+    kb_break_if(p, kb_ge(p, kb_get(p, it), maxit));
+    let x = kb_get(p, zx); let y = kb_get(p, zy);
+    let xx = kb_mul(p, x, x); let yy = kb_mul(p, y, y);
+    kb_break_if(p, kb_gt(p, kb_add(p, xx, yy), kb_f32(p, 4.0)));
+    kb_set(p, zy, kb_add(p, kb_mul(p, kb_mul(p, x, y), kb_f32(p, 2.0)), cy));
+    kb_set(p, zx, kb_add(p, kb_sub(p, xx, yy), cx));
+    kb_set(p, it, kb_add(p, kb_get(p, it), kb_u32(p, 1)));
+    kb_endloop(p);
+    kb_store(p, out, kb_add(p, kb_mul(p, py, w), px), kb_get(p, it));
+
+    let ctx = kg_open_best();
+    println("running on", kg_describe(ctx));
+    let img = kg_buffer(ctx, W * H * 4);
+    let k = kg_kernel(ctx, p);
+    if (k == null) { println(kg_error()); return 1; }
+    let a = kg_args(); kg_arg_buf(a, img); kg_arg_u32(a, W); kg_arg_u32(a, H); kg_arg_u32(a, MAXIT);
+    let t0 = kg_now();
+    kg_launch(ctx, k, a, kg_cdiv(W, 16), kg_cdiv(H, 16), 1);
+    kg_sync(ctx);
+    println(f"rendered {W}x{H} in {(kg_now() - t0) * 1000.0} ms");
+    let iters = alloc(W * H * 4) as *u32;
+    kg_read(img, 0, iters as *u8, W * H * 4);
+    // PGM: "P5 w h 255" followed by one byte per pixel
+    let header = f"P5 {W} {H} 255\n";
+    let hl = strlen(header);
+    let file = alloc(hl + W * H) as *u8;
+    memcpy(file, header, hl);
+    for (i in 0..W * H) { let v = iters[i]; file[hl + i] = v >= MAXIT ? 0 : (255 - (v * 255 / MAXIT)) as u8; }
+    kg_save_file("mandelbrot.pgm", file, hl + W * H);
+    println("wrote mandelbrot.pgm");
+    kg_close(ctx);
+    return 0;
+}

@@ -1,0 +1,105 @@
+// types.kc -- the objects of kgpu and the interface every backend implements.
+// Author: Divyanshu Sinha (MIT License)
+import "ir.kc";
+
+// ---- backends
+const KG_BE_CPU = 1;        // the always-present software device (a KGIR interpreter and bounds-checking validator)
+const KG_BE_VULKAN = 2;
+const KG_BE_OPENCL = 3;
+const KG_BE_METAL = 4;
+const KG_BE_CUDA = 5;
+const KG_BE_D3D12 = 6;
+const KG_NBACKENDS = 7;
+
+// ---- device kinds
+const KG_DEV_OTHER = 0;
+const KG_DEV_CPU = 1;
+const KG_DEV_INTEGRATED = 2;
+const KG_DEV_DISCRETE = 3;
+const KG_DEV_VIRTUAL = 4;
+
+const KG_MAX_DEVICES = 32;
+const KG_KCACHE = 256;
+
+struct KgDevice {
+    backend: int, kind: int, local_index: int,
+    name: u8[128], vendor: int,
+    max_invocations: int, max_size: int[3], max_groups: int[3], shared_bytes: int,
+    mem_bytes: int, units: int, score: int, subgroup: int,
+    h0: int, h1: int, h2: int, id: int
+}
+
+struct KgCtx {
+    dev: *KgDevice, be: *KgBackend, impl: int, impl2: int, impl3: int,
+    n_bufs: int, n_kernels: int, launches: int, syncs: int, bytes_up: int, bytes_down: int,
+    t_launch: float, t_wait: float, oob: int, pending: int,
+    kc_hash: *int, kc_ptr: *int, n_kc: int, kc_cap: int,
+    pool: int[96], pool_n: int, pool_bytes: int, pool_hits: int, pool_misses: int,
+    prof: int, scope_depth: int, gemm_pick: int
+}
+
+struct KgBuf { ctx: *KgCtx, bytes: int, impl: int, impl2: int, impl3: int, host: *u8, live: int, pooled: int }
+
+struct KgKernel { ctx: *KgCtx, prog: *KgProg, impl: int, impl2: int, impl3: int, impl4: int, impl5: int, launches: int, t_total: float, t_max: float, own_prog: int }
+
+struct KgArgs { nb: int, bufs: int[8], ns: int, sc: int[16], sc_ty: int[16] }
+
+struct KgBackend {
+    id: int, name: *u8,
+    enumerate: fn() -> int,
+    open: fn(*KgCtx) -> int,
+    close: fn(*KgCtx),
+    buf_new: fn(*KgCtx, *KgBuf) -> int,
+    buf_free: fn(*KgCtx, *KgBuf),
+    buf_write: fn(*KgCtx, *KgBuf, int, *u8, int) -> int,
+    buf_read: fn(*KgCtx, *KgBuf, int, *u8, int) -> int,
+    buf_copy: fn(*KgCtx, *KgBuf, int, *KgBuf, int, int) -> int,
+    buf_zero: fn(*KgCtx, *KgBuf, int, int) -> int,
+    kernel_new: fn(*KgCtx, *KgKernel) -> int,
+    kernel_free: fn(*KgCtx, *KgKernel),
+    launch: fn(*KgCtx, *KgKernel, *KgArgs, int, int, int) -> int,
+    sync: fn(*KgCtx) -> int
+}
+
+// ---- kernel arguments
+fn kg_args() -> *KgArgs { return alloc(sizeof(KgArgs)) as *KgArgs; }
+fn kg_args_free(a: *KgArgs) { free(a as *u8); }
+fn kg_args_reset(a: *KgArgs) { memset(a as *u8, 0, sizeof(KgArgs)); }
+fn kg_arg_buf(a: *KgArgs, b: *KgBuf) -> *KgArgs {
+    if (a->nb >= KG_MAX_BUFS) { kg_set_error("kgpu: too many buffer arguments"); return a; }
+    a->bufs[a->nb] = b as int; a->nb++;
+    return a;
+}
+fn kg_arg_i32(a: *KgArgs, v: int) -> *KgArgs {
+    if (a->ns >= KG_MAX_SCALARS) { kg_set_error("kgpu: too many scalar arguments"); return a; }
+    a->sc[a->ns] = kg_s32(v); a->sc_ty[a->ns] = KT_I32; a->ns++;
+    return a;
+}
+fn kg_arg_u32(a: *KgArgs, v: int) -> *KgArgs {
+    if (a->ns >= KG_MAX_SCALARS) { kg_set_error("kgpu: too many scalar arguments"); return a; }
+    a->sc[a->ns] = kg_u32(v); a->sc_ty[a->ns] = KT_U32; a->ns++;
+    return a;
+}
+fn kg_arg_f32(a: *KgArgs, v: float) -> *KgArgs {
+    if (a->ns >= KG_MAX_SCALARS) { kg_set_error("kgpu: too many scalar arguments"); return a; }
+    a->sc[a->ns] = kg_f32bits(v); a->sc_ty[a->ns] = KT_F32; a->ns++;
+    return a;
+}
+
+// ---- the device table, filled by the backends' enumerate functions
+var kg_devs: KgDevice[32];
+var kg_ndev: int;
+fn kg_dev_add(backend: int) -> *KgDevice {
+    if (kg_ndev >= KG_MAX_DEVICES) { return null; }
+    let d = &kg_devs[kg_ndev];
+    memset(d as *u8, 0, sizeof(KgDevice));
+    d->backend = backend; d->id = kg_ndev;
+    kg_ndev++;
+    return d;
+}
+fn kg_dev_name(d: *KgDevice, s: *u8) {
+    var n = strlen(s);
+    if (n > 126) { n = 126; }
+    memcpy(&d->name[0], s, n);
+    d->name[n] = 0;
+}

@@ -1,0 +1,570 @@
+// ops.kc -- ready-made GPU operations built from KGIR kernels: element-wise maths, reductions, dot, matrix multiply, transpose,
+// softmax, prefix sum, histogram and sort.  Every function takes buffers of 32-bit elements and returns 0 on success, -1 on error
+// (see kg_error()).  Kernels are built once per process and compiled once per context.
+// Author: Divyanshu Sinha (MIT License)
+import "core.kc";
+
+#define QI(v) kb_i32(p, v)
+#define QU(v) kb_u32(p, v)
+#define QF(v) kb_f32(p, v)
+#define QADD(a, b) kb_add(p, a, b)
+#define QSUB(a, b) kb_sub(p, a, b)
+#define QMUL(a, b) kb_mul(p, a, b)
+#define QDIV(a, b) kb_div(p, a, b)
+#define QLT(a, b) kb_lt(p, a, b)
+#define QGE(a, b) kb_ge(p, a, b)
+#define QLD(b, i) kb_load(p, b, i)
+
+const OP_ADD = 1;
+const OP_SUB = 2;
+const OP_MUL = 3;
+const OP_DIV = 4;
+const OP_MIN = 5;
+const OP_MAX = 6;
+const OP_POW = 7;
+
+const OPU_NEG = 1;
+const OPU_ABS = 2;
+const OPU_SQRT = 3;
+const OPU_EXP = 4;
+const OPU_LOG = 5;
+const OPU_SIN = 6;
+const OPU_COS = 7;
+const OPU_TANH = 8;
+const OPU_RELU = 9;
+const OPU_SIGMOID = 10;
+const OPU_FLOOR = 11;
+const OPU_CEIL = 12;
+const OPU_SQUARE = 13;
+const OPU_RECIP = 14;
+const OPU_GELU = 15;
+const OPU_SILU = 16;
+const OPU_SOFTPLUS = 17;
+const OPU_SIGN = 18;
+const OPU_RSQRT = 19;
+const OPU_FRACT = 20;
+const OPU_LEAKY = 21;
+const OPU_EXP2 = 22;
+const OPU_LOG2 = 23;
+
+var ops_progs: int[96];            // KgProg* by slot
+
+fn ops_check(b: *KgBuf, n: int, what: *u8) -> int {
+    if (b == null || b->live == 0) { kg_set_error("kgpu: a buffer argument is null or freed"); return -1; }
+    if (n < 0 || n * 4 > b->bytes) { kg_set_error(what); return -1; }
+    return 0;
+}
+
+fn ops_run(ctx: *KgCtx, p: *KgProg, a: *KgArgs, gx: int, gy: int) -> int {
+    let k = kg_kernel(ctx, p);
+    if (k == null) { kg_args_free(a); return -1; }
+    let r = kg_launch(ctx, k, a, gx, gy, 1);
+    kg_args_free(a);
+    return r;
+}
+fn ops_run_groups(ctx: *KgCtx, p: *KgProg, a: *KgArgs, groups: int) -> int {
+    let k = kg_kernel(ctx, p);
+    if (k == null) { kg_args_free(a); return -1; }
+    let r = kg_launch_groups(ctx, k, a, groups);
+    kg_args_free(a);
+    return r;
+}
+
+// ---- fill
+fn ops_prog_fill() -> *KgProg {
+    if (ops_progs[0] != 0) { return ops_progs[0] as *KgProg; }
+    let p = kb_new("kg_fill");
+    let out = kb_buf(p, KT_F32, 0); let v = kb_scalar(p, KT_F32); let n = kb_scalar(p, KT_U32);
+    let i = kb_gid_linear(p);
+    kb_return_if(p, QGE(i, n));
+    kb_store(p, out, i, v);
+    kb_finish(p);
+    ops_progs[0] = p as int;
+    return p;
+}
+fn kg_fill_f32(ctx: *KgCtx, out: *KgBuf, n: int, value: float) -> int {
+    if (ops_check(out, n, "kgpu: fill past the end of the buffer") != 0) { return -1; }
+    let a = kg_args(); kg_arg_buf(a, out); kg_arg_f32(a, value); kg_arg_u32(a, n);
+    let p = ops_prog_fill();
+    return ops_run_groups(ctx, p, a, kg_cdiv(n, p->lx));
+}
+
+/// fill with a 32-bit pattern (for u32 / i32 buffers; f32 buffers: kg_fill_f32)
+fn ops_prog_fill_u32() -> *KgProg {
+    if (ops_progs[47] != 0) { return ops_progs[47] as *KgProg; }
+    let p = kb_new("kg_fill_u32");
+    let out = kb_buf(p, KT_U32, 0); let v = kb_scalar(p, KT_U32); let n = kb_scalar(p, KT_U32);
+    let i = kb_gid_linear(p);
+    kb_return_if(p, QGE(i, n));
+    kb_store(p, out, i, v);
+    kb_finish(p);
+    ops_progs[47] = p as int;
+    return p;
+}
+fn kg_fill_u32(ctx: *KgCtx, out: *KgBuf, n: int, value: int) -> int {
+    if (ops_check(out, n, "kgpu: fill past the end of the buffer") != 0) { return -1; }
+    let a = kg_args(); kg_arg_buf(a, out); kg_arg_u32(a, value); kg_arg_u32(a, n);
+    let p = ops_prog_fill_u32();
+    return ops_run_groups(ctx, p, a, kg_cdiv(n, p->lx));
+}
+fn kg_fill_i32(ctx: *KgCtx, out: *KgBuf, n: int, value: int) -> int { return kg_fill_u32(ctx, out, n, value); }
+
+// ---- element-wise binary: out = a (op) b
+fn ops_prog_binary(op: int) -> *KgProg {
+    let slot = 1 + op;
+    if (ops_progs[slot] != 0) { return ops_progs[slot] as *KgProg; }
+    let p = kb_new(f"kg_binary{op}");
+    let x = kb_buf(p, KT_F32, 1); let y = kb_buf(p, KT_F32, 1); let out = kb_buf(p, KT_F32, 0); let n = kb_scalar(p, KT_U32);
+    let i = kb_gid_linear(p);
+    kb_return_if(p, QGE(i, n));
+    let a = QLD(x, i); let b = QLD(y, i);
+    var r = 0;
+    if (op == OP_ADD) { r = QADD(a, b); } else if (op == OP_SUB) { r = QSUB(a, b); } else if (op == OP_MUL) { r = QMUL(a, b); }
+    else if (op == OP_DIV) { r = QDIV(a, b); } else if (op == OP_MIN) { r = kb_min(p, a, b); } else if (op == OP_MAX) { r = kb_max(p, a, b); }
+    else { r = kb_pow(p, a, b); }
+    kb_store(p, out, i, r);
+    kb_finish(p);
+    ops_progs[slot] = p as int;
+    return p;
+}
+fn kg_binary_f32(ctx: *KgCtx, op: int, out: *KgBuf, x: *KgBuf, y: *KgBuf, n: int) -> int {
+    if (op < OP_ADD || op > OP_POW) { kg_set_error("kgpu: unknown binary operation"); return -1; }
+    if (ops_check(out, n, "kgpu: output too small") != 0 || ops_check(x, n, "kgpu: input too small") != 0 || ops_check(y, n, "kgpu: input too small") != 0) { return -1; }
+    let a = kg_args(); kg_arg_buf(a, x); kg_arg_buf(a, y); kg_arg_buf(a, out); kg_arg_u32(a, n);
+    let p = ops_prog_binary(op);
+    return ops_run_groups(ctx, p, a, kg_cdiv(n, p->lx));
+}
+fn kg_add_f32(ctx: *KgCtx, out: *KgBuf, x: *KgBuf, y: *KgBuf, n: int) -> int { return kg_binary_f32(ctx, OP_ADD, out, x, y, n); }
+fn kg_mul_f32(ctx: *KgCtx, out: *KgBuf, x: *KgBuf, y: *KgBuf, n: int) -> int { return kg_binary_f32(ctx, OP_MUL, out, x, y, n); }
+
+// ---- element-wise unary: out = f(x)
+fn ops_prog_unary(op: int) -> *KgProg {
+    let slot = op <= 14 ? 12 + op : 48 + op;
+    if (ops_progs[slot] != 0) { return ops_progs[slot] as *KgProg; }
+    let p = kb_new(f"kg_unary{op}");
+    let x = kb_buf(p, KT_F32, 1); let out = kb_buf(p, KT_F32, 0); let n = kb_scalar(p, KT_U32);
+    let i = kb_gid_linear(p);
+    kb_return_if(p, QGE(i, n));
+    let a = QLD(x, i);
+    var r = 0;
+    if (op == OPU_NEG) { r = kb_neg(p, a); } else if (op == OPU_ABS) { r = kb_abs(p, a); } else if (op == OPU_SQRT) { r = kb_sqrt(p, a); }
+    else if (op == OPU_EXP) { r = kb_exp(p, a); } else if (op == OPU_LOG) { r = kb_log(p, a); } else if (op == OPU_SIN) { r = kb_sin(p, a); }
+    else if (op == OPU_COS) { r = kb_cos(p, a); } else if (op == OPU_TANH) { r = kb_tanh(p, a); }
+    else if (op == OPU_RELU) { r = kb_max(p, a, QF(0.0)); }
+    else if (op == OPU_SIGMOID) { r = QDIV(QF(1.0), QADD(QF(1.0), kb_exp(p, kb_neg(p, a)))); }
+    else if (op == OPU_FLOOR) { r = kb_floor(p, a); } else if (op == OPU_CEIL) { r = kb_ceil(p, a); }
+    else if (op == OPU_SQUARE) { r = QMUL(a, a); } else if (op == OPU_RECIP) { r = QDIV(QF(1.0), a); }
+    else if (op == OPU_GELU) {
+        let x3 = QMUL(QMUL(a, a), a);
+        let inner = QMUL(QF(0.7978845608028654), kb_fma(p, QF(0.044715), x3, a));
+        r = QMUL(QMUL(QF(0.5), a), QADD(QF(1.0), kb_tanh(p, inner)));
+    }
+    else if (op == OPU_SILU) { r = QDIV(a, QADD(QF(1.0), kb_exp(p, kb_neg(p, a)))); }
+    else if (op == OPU_SOFTPLUS) { r = kb_select(p, kb_gt(p, a, QF(20.0)), a, kb_log(p, QADD(QF(1.0), kb_exp(p, a)))); }
+    else if (op == OPU_SIGN) { r = kb_sign(p, a); }
+    else if (op == OPU_RSQRT) { r = kb_rsqrt(p, a); }
+    else if (op == OPU_FRACT) { r = kb_fract(p, a); }
+    else if (op == OPU_LEAKY) { r = kb_select(p, QLT(a, QF(0.0)), QMUL(a, QF(0.01)), a); }
+    else if (op == OPU_EXP2) { r = kb_exp2(p, a); }
+    else { r = kb_log2(p, a); }
+    kb_store(p, out, i, r);
+    kb_finish(p);
+    ops_progs[slot] = p as int;
+    return p;
+}
+fn kg_unary_f32(ctx: *KgCtx, op: int, out: *KgBuf, x: *KgBuf, n: int) -> int {
+    if (op < OPU_NEG || op > OPU_LOG2) { kg_set_error("kgpu: unknown unary operation"); return -1; }
+    if (ops_check(out, n, "kgpu: output too small") != 0 || ops_check(x, n, "kgpu: input too small") != 0) { return -1; }
+    let a = kg_args(); kg_arg_buf(a, x); kg_arg_buf(a, out); kg_arg_u32(a, n);
+    let p = ops_prog_unary(op);
+    return ops_run_groups(ctx, p, a, kg_cdiv(n, p->lx));
+}
+
+// ---- out = x * s + t  and  y += alpha * x
+fn ops_prog_scale_add() -> *KgProg {
+    if (ops_progs[30] != 0) { return ops_progs[30] as *KgProg; }
+    let p = kb_new("kg_scale_add");
+    let x = kb_buf(p, KT_F32, 1); let out = kb_buf(p, KT_F32, 0); let s = kb_scalar(p, KT_F32); let t = kb_scalar(p, KT_F32); let n = kb_scalar(p, KT_U32);
+    let i = kb_gid_linear(p);
+    kb_return_if(p, QGE(i, n));
+    kb_store(p, out, i, kb_fma(p, QLD(x, i), s, t));
+    kb_finish(p);
+    ops_progs[30] = p as int;
+    return p;
+}
+fn kg_scale_add_f32(ctx: *KgCtx, out: *KgBuf, x: *KgBuf, s: float, t: float, n: int) -> int {
+    if (ops_check(out, n, "kgpu: output too small") != 0 || ops_check(x, n, "kgpu: input too small") != 0) { return -1; }
+    let a = kg_args(); kg_arg_buf(a, x); kg_arg_buf(a, out); kg_arg_f32(a, s); kg_arg_f32(a, t); kg_arg_u32(a, n);
+    let p = ops_prog_scale_add();
+    return ops_run_groups(ctx, p, a, kg_cdiv(n, p->lx));
+}
+fn ops_prog_axpy() -> *KgProg {
+    if (ops_progs[31] != 0) { return ops_progs[31] as *KgProg; }
+    let p = kb_new("kg_axpy");
+    let x = kb_buf(p, KT_F32, 1); let y = kb_buf(p, KT_F32, 0); let al = kb_scalar(p, KT_F32); let n = kb_scalar(p, KT_U32);
+    let i = kb_gid_linear(p);
+    kb_return_if(p, QGE(i, n));
+    kb_store(p, y, i, kb_fma(p, al, QLD(x, i), QLD(y, i)));
+    kb_finish(p);
+    ops_progs[31] = p as int;
+    return p;
+}
+fn kg_axpy_f32(ctx: *KgCtx, y: *KgBuf, x: *KgBuf, alpha: float, n: int) -> int {
+    if (ops_check(y, n, "kgpu: y too small") != 0 || ops_check(x, n, "kgpu: x too small") != 0) { return -1; }
+    let a = kg_args(); kg_arg_buf(a, x); kg_arg_buf(a, y); kg_arg_f32(a, alpha); kg_arg_u32(a, n);
+    let p = ops_prog_axpy();
+    return ops_run_groups(ctx, p, a, kg_cdiv(n, p->lx));
+}
+
+// ---- reductions: a tree in shared memory per work-group, then a second pass over the partial results
+/// emits the shared-memory tree reduction of sh[0..256) into sh[0] (op: 0 sum, 1 min, 2 max); every thread must call it
+fn ops_tree(p: *KgProg, sh: int, tid: int, op: int) {
+    let s = kb_var(p, QU(128));
+    kb_loop(p);
+    kb_break_if(p, kb_eq(p, kb_get(p, s), QU(0)));
+    kb_if(p, QLT(tid, kb_get(p, s)));
+    let x = kb_sload(p, sh, tid);
+    let y = kb_sload(p, sh, QADD(tid, kb_get(p, s)));
+    kb_sstore(p, sh, tid, op == 0 ? QADD(x, y) : (op == 1 ? kb_min(p, x, y) : kb_max(p, x, y)));
+    kb_endif(p);
+    kb_barrier(p);
+    kb_set(p, s, kb_shr(p, kb_get(p, s), QU(1)));
+    kb_endloop(p);
+}
+fn ops_prog_reduce(op: int) -> *KgProg {
+    let slot = 32 + op;
+    if (ops_progs[slot] != 0) { return ops_progs[slot] as *KgProg; }
+    let p = kb_new(f"kg_reduce{op}");
+    kb_local_size(p, 256, 1, 1);
+    let inp = kb_buf(p, KT_F32, 1); let out = kb_buf(p, KT_F32, 0); let n = kb_scalar(p, KT_U32);
+    let sh = kb_shared(p, KT_F32, 256);
+    let tid = kb_lid(p, 0);
+    let stride = kb_gsize(p, 0);
+    var ident = 0.0;
+    if (op == 1) { ident = 3.4028234e38; } else if (op == 2) { ident = -3.4028234e38; }
+    let acc = kb_var(p, QF(ident));
+    let i = kb_var(p, kb_gid(p, 0));
+    kb_loop(p);
+    kb_break_if(p, QGE(kb_get(p, i), n));
+    let v = QLD(inp, kb_get(p, i));
+    let a0 = kb_get(p, acc);
+    kb_set(p, acc, op == 0 ? QADD(a0, v) : (op == 1 ? kb_min(p, a0, v) : kb_max(p, a0, v)));
+    kb_set(p, i, QADD(kb_get(p, i), stride));
+    kb_endloop(p);
+    kb_sstore(p, sh, tid, kb_get(p, acc));
+    kb_barrier(p);
+    ops_tree(p, sh, tid, op);
+    kb_if(p, kb_eq(p, tid, QU(0)));
+    kb_store(p, out, kb_group(p, 0), kb_sload(p, sh, QU(0)));
+    kb_endif(p);
+    kb_finish(p);
+    ops_progs[slot] = p as int;
+    return p;
+}
+/// op: 0 sum, 1 min, 2 max; the result is written to *result
+fn kg_reduce_f32(ctx: *KgCtx, op: int, x: *KgBuf, n: int, result: *float) -> int {
+    if (op < 0 || op > 2) { kg_set_error("kgpu: unknown reduction"); return -1; }
+    if (ops_check(x, n, "kgpu: input too small") != 0) { return -1; }
+    if (n == 0) { *result = op == 0 ? 0.0 : (op == 1 ? 3.4028234e38 : -3.4028234e38); return 0; }
+    let p = ops_prog_reduce(op);
+    var groups = kg_cdiv(n, 256);
+    if (groups > 256) { groups = 256; }
+    let part = kg_tmp(ctx, 256 * 4);
+    if (part == null) { return -1; }
+    let a = kg_args(); kg_arg_buf(a, x); kg_arg_buf(a, part); kg_arg_u32(a, n);
+    var r = ops_run(ctx, p, a, groups, 1);
+    if (r == 0) {
+        let b = kg_args(); kg_arg_buf(b, part); kg_arg_buf(b, part); kg_arg_u32(b, groups);
+        // second pass: one group reads the partials and overwrites element 0 (all reads happen before the final store)
+        r = ops_run(ctx, p, b, 1, 1);
+    }
+    if (r == 0) { var v: f32; r = kg_read(part, 0, &v as *u8, 4); *result = v; }
+    kg_tmp_release(part);
+    return r;
+}
+fn kg_sum_f32(ctx: *KgCtx, x: *KgBuf, n: int) -> float { var r = 0.0; kg_reduce_f32(ctx, 0, x, n, &r); return r; }
+fn kg_min_f32(ctx: *KgCtx, x: *KgBuf, n: int) -> float { var r = 0.0; kg_reduce_f32(ctx, 1, x, n, &r); return r; }
+fn kg_max_f32(ctx: *KgCtx, x: *KgBuf, n: int) -> float { var r = 0.0; kg_reduce_f32(ctx, 2, x, n, &r); return r; }
+fn kg_dot_f32(ctx: *KgCtx, x: *KgBuf, y: *KgBuf, n: int) -> float {
+    let tmp = kg_tmp(ctx, n * 4);
+    if (tmp == null) { return 0.0; }
+    var r = 0.0;
+    if (kg_mul_f32(ctx, tmp, x, y, n) == 0) { kg_reduce_f32(ctx, 0, tmp, n, &r); }
+    kg_tmp_release(tmp);
+    return r;
+}
+
+// ---- matrix multiply: C[m x n] = A[m x k] * B[k x n], row-major, 16 x 16 tiles through shared memory
+fn ops_prog_matmul() -> *KgProg {
+    if (ops_progs[40] != 0) { return ops_progs[40] as *KgProg; }
+    let p = kb_new("kg_matmul");
+    kb_local_size(p, 16, 16, 1);
+    let A = kb_buf(p, KT_F32, 1); let B = kb_buf(p, KT_F32, 1); let C = kb_buf(p, KT_F32, 0);
+    let M = kb_scalar(p, KT_U32); let N = kb_scalar(p, KT_U32); let K = kb_scalar(p, KT_U32);
+    let shA = kb_shared(p, KT_F32, 256); let shB = kb_shared(p, KT_F32, 256);
+    let tx = kb_lid(p, 0); let ty = kb_lid(p, 1);
+    let col = kb_gid(p, 0); let row = kb_gid(p, 1);
+    let acc = kb_var(p, QF(0.0));
+    let t = kb_var(p, QU(0));
+    let ntiles = kb_div(p, QADD(K, QU(15)), QU(16));
+    kb_loop(p);
+    kb_break_if(p, QGE(kb_get(p, t), ntiles));
+    let ac = QADD(QMUL(kb_get(p, t), QU(16)), tx);
+    let av = kb_var(p, QF(0.0));
+    kb_if(p, kb_land(p, QLT(row, M), QLT(ac, K)));
+    kb_set(p, av, QLD(A, QADD(QMUL(row, K), ac)));
+    kb_endif(p);
+    kb_sstore(p, shA, QADD(QMUL(ty, QU(16)), tx), kb_get(p, av));
+    let br = QADD(QMUL(kb_get(p, t), QU(16)), ty);
+    let bv = kb_var(p, QF(0.0));
+    kb_if(p, kb_land(p, QLT(br, K), QLT(col, N)));
+    kb_set(p, bv, QLD(B, QADD(QMUL(br, N), col)));
+    kb_endif(p);
+    kb_sstore(p, shB, QADD(QMUL(ty, QU(16)), tx), kb_get(p, bv));
+    kb_barrier(p);
+    let kk = kb_for_begin(p, QU(0), QU(16));
+    let prod = QMUL(kb_sload(p, shA, QADD(QMUL(ty, QU(16)), kb_get(p, kk))), kb_sload(p, shB, QADD(QMUL(kb_get(p, kk), QU(16)), tx)));
+    kb_set(p, acc, QADD(kb_get(p, acc), prod));
+    kb_for_end(p, kk, QU(1));
+    kb_barrier(p);
+    kb_set(p, t, QADD(kb_get(p, t), QU(1)));
+    kb_endloop(p);
+    kb_if(p, kb_land(p, QLT(row, M), QLT(col, N)));
+    kb_store(p, C, QADD(QMUL(row, N), col), kb_get(p, acc));
+    kb_endif(p);
+    kb_finish(p);
+    ops_progs[40] = p as int;
+    return p;
+}
+fn kg_matmul_basic_f32(ctx: *KgCtx, c: *KgBuf, a: *KgBuf, b: *KgBuf, m: int, n: int, k: int) -> int {
+    if (ops_check(c, m * n, "kgpu: C too small") != 0 || ops_check(a, m * k, "kgpu: A too small") != 0 || ops_check(b, k * n, "kgpu: B too small") != 0) { return -1; }
+    if (m <= 0 || n <= 0 || k <= 0) { return 0; }
+    let g = kg_args(); kg_arg_buf(g, a); kg_arg_buf(g, b); kg_arg_buf(g, c); kg_arg_u32(g, m); kg_arg_u32(g, n); kg_arg_u32(g, k);
+    return ops_run(ctx, ops_prog_matmul(), g, kg_cdiv(n, 16), kg_cdiv(m, 16));
+}
+
+// ---- transpose: out[cols x rows] = in[rows x cols]^T
+fn ops_prog_transpose() -> *KgProg {
+    if (ops_progs[41] != 0) { return ops_progs[41] as *KgProg; }
+    let p = kb_new("kg_transpose");
+    kb_local_size(p, 16, 16, 1);
+    let inp = kb_buf(p, KT_F32, 1); let out = kb_buf(p, KT_F32, 0); let rows = kb_scalar(p, KT_U32); let cols = kb_scalar(p, KT_U32);
+    let tile = kb_shared(p, KT_F32, 16 * 17);
+    let lx = kb_lid(p, 0); let ly = kb_lid(p, 1);
+    let x = QADD(QMUL(kb_group(p, 0), QU(16)), lx);
+    let y = QADD(QMUL(kb_group(p, 1), QU(16)), ly);
+    kb_if(p, kb_land(p, QLT(x, cols), QLT(y, rows)));
+    kb_sstore(p, tile, QADD(QMUL(ly, QU(17)), lx), QLD(inp, QADD(QMUL(y, cols), x)));
+    kb_endif(p);
+    kb_barrier(p);
+    let ox = QADD(QMUL(kb_group(p, 1), QU(16)), lx);
+    let oy = QADD(QMUL(kb_group(p, 0), QU(16)), ly);
+    kb_if(p, kb_land(p, QLT(ox, rows), QLT(oy, cols)));
+    kb_store(p, out, QADD(QMUL(oy, rows), ox), kb_sload(p, tile, QADD(QMUL(lx, QU(17)), ly)));
+    kb_endif(p);
+    kb_finish(p);
+    ops_progs[41] = p as int;
+    return p;
+}
+fn kg_transpose_f32(ctx: *KgCtx, out: *KgBuf, inp: *KgBuf, rows: int, cols: int) -> int {
+    if (ops_check(out, rows * cols, "kgpu: output too small") != 0 || ops_check(inp, rows * cols, "kgpu: input too small") != 0) { return -1; }
+    if (rows <= 0 || cols <= 0) { return 0; }
+    let g = kg_args(); kg_arg_buf(g, inp); kg_arg_buf(g, out); kg_arg_u32(g, rows); kg_arg_u32(g, cols);
+    return ops_run(ctx, ops_prog_transpose(), g, kg_cdiv(cols, 16), kg_cdiv(rows, 16));
+}
+
+// ---- row-wise softmax: one work-group per row
+fn ops_prog_softmax() -> *KgProg {
+    if (ops_progs[42] != 0) { return ops_progs[42] as *KgProg; }
+    let p = kb_new("kg_softmax");
+    kb_local_size(p, 256, 1, 1);
+    let inp = kb_buf(p, KT_F32, 1); let out = kb_buf(p, KT_F32, 0); let cols = kb_scalar(p, KT_U32);
+    let sh = kb_shared(p, KT_F32, 256);
+    let tid = kb_lid(p, 0);
+    let base = QMUL(kb_group_linear(p), cols);
+    // max
+    let m = kb_var(p, QF(-3.4028234e38));
+    let j = kb_var(p, tid);
+    kb_loop(p); kb_break_if(p, QGE(kb_get(p, j), cols));
+    kb_set(p, m, kb_max(p, kb_get(p, m), QLD(inp, QADD(base, kb_get(p, j)))));
+    kb_set(p, j, QADD(kb_get(p, j), QU(256)));
+    kb_endloop(p);
+    kb_sstore(p, sh, tid, kb_get(p, m));
+    kb_barrier(p);
+    ops_tree(p, sh, tid, 2);
+    let mx = kb_var(p, kb_sload(p, sh, QU(0)));
+    kb_barrier(p);
+    // exp and sum
+    let s = kb_var(p, QF(0.0));
+    kb_set(p, j, tid);
+    kb_loop(p); kb_break_if(p, QGE(kb_get(p, j), cols));
+    let e = kb_exp(p, QSUB(QLD(inp, QADD(base, kb_get(p, j))), kb_get(p, mx)));
+    kb_store(p, out, QADD(base, kb_get(p, j)), e);
+    kb_set(p, s, QADD(kb_get(p, s), e));
+    kb_set(p, j, QADD(kb_get(p, j), QU(256)));
+    kb_endloop(p);
+    kb_sstore(p, sh, tid, kb_get(p, s));
+    kb_barrier(p);
+    ops_tree(p, sh, tid, 0);
+    let total = kb_var(p, kb_sload(p, sh, QU(0)));
+    // normalise (each thread touches only the elements it wrote itself)
+    kb_set(p, j, tid);
+    kb_loop(p); kb_break_if(p, QGE(kb_get(p, j), cols));
+    let ix = QADD(base, kb_get(p, j));
+    kb_store(p, out, ix, QDIV(QLD(out, ix), kb_get(p, total)));
+    kb_set(p, j, QADD(kb_get(p, j), QU(256)));
+    kb_endloop(p);
+    kb_finish(p);
+    ops_progs[42] = p as int;
+    return p;
+}
+fn kg_softmax_f32(ctx: *KgCtx, out: *KgBuf, inp: *KgBuf, rows: int, cols: int) -> int {
+    if (ops_check(out, rows * cols, "kgpu: output too small") != 0 || ops_check(inp, rows * cols, "kgpu: input too small") != 0) { return -1; }
+    if (rows <= 0 || cols <= 0) { return 0; }
+    let g = kg_args(); kg_arg_buf(g, inp); kg_arg_buf(g, out); kg_arg_u32(g, cols);
+    return ops_run_groups(ctx, ops_prog_softmax(), g, rows);
+}
+
+// ---- inclusive prefix sum (block scan + scan of the block sums + add back)
+fn ops_prog_scan_block() -> *KgProg {
+    if (ops_progs[43] != 0) { return ops_progs[43] as *KgProg; }
+    let p = kb_new("kg_scan_block");
+    kb_local_size(p, 256, 1, 1);
+    let inp = kb_buf(p, KT_F32, 1); let out = kb_buf(p, KT_F32, 0); let sums = kb_buf(p, KT_F32, 0); let n = kb_scalar(p, KT_U32);
+    let sh = kb_shared(p, KT_F32, 256);
+    let tid = kb_lid(p, 0); let gid = kb_gid_linear(p);
+    let v = kb_var(p, QF(0.0));
+    kb_if(p, QLT(gid, n)); kb_set(p, v, QLD(inp, gid)); kb_endif(p);
+    kb_sstore(p, sh, tid, kb_get(p, v));
+    kb_barrier(p);
+    let off = kb_var(p, QU(1));
+    kb_loop(p);
+    kb_break_if(p, QGE(kb_get(p, off), QU(256)));
+    let x = kb_sload(p, sh, tid);
+    let y = kb_var(p, QF(0.0));
+    kb_if(p, QGE(tid, kb_get(p, off))); kb_set(p, y, kb_sload(p, sh, QSUB(tid, kb_get(p, off)))); kb_endif(p);
+    kb_barrier(p);
+    kb_sstore(p, sh, tid, QADD(x, kb_get(p, y)));
+    kb_barrier(p);
+    kb_set(p, off, kb_shl(p, kb_get(p, off), QU(1)));
+    kb_endloop(p);
+    kb_if(p, QLT(gid, n)); kb_store(p, out, gid, kb_sload(p, sh, tid)); kb_endif(p);
+    kb_if(p, kb_eq(p, tid, QU(255))); kb_store(p, sums, kb_group_linear(p), kb_sload(p, sh, tid)); kb_endif(p);
+    kb_finish(p);
+    ops_progs[43] = p as int;
+    return p;
+}
+fn ops_prog_scan_add() -> *KgProg {
+    if (ops_progs[44] != 0) { return ops_progs[44] as *KgProg; }
+    let p = kb_new("kg_scan_add");
+    kb_local_size(p, 256, 1, 1);
+    let out = kb_buf(p, KT_F32, 0); let offs = kb_buf(p, KT_F32, 1); let n = kb_scalar(p, KT_U32);
+    let gid = kb_gid_linear(p);
+    kb_return_if(p, QGE(gid, n));
+    let g = kb_group_linear(p);
+    kb_if(p, kb_gt(p, g, QU(0)));
+    kb_store(p, out, gid, QADD(QLD(out, gid), QLD(offs, QSUB(g, QU(1)))));
+    kb_endif(p);
+    kb_finish(p);
+    ops_progs[44] = p as int;
+    return p;
+}
+fn kg_scan_basic_f32(ctx: *KgCtx, out: *KgBuf, inp: *KgBuf, n: int) -> int {
+    if (ops_check(out, n, "kgpu: output too small") != 0 || ops_check(inp, n, "kgpu: input too small") != 0) { return -1; }
+    if (n <= 0) { return 0; }
+    let nb = kg_cdiv(n, 256);
+    let sums = kg_tmp(ctx, nb * 4);
+    if (sums == null) { return -1; }
+    let g = kg_args(); kg_arg_buf(g, inp); kg_arg_buf(g, out); kg_arg_buf(g, sums); kg_arg_u32(g, n);
+    var r = ops_run_groups(ctx, ops_prog_scan_block(), g, nb);
+    if (r == 0 && nb > 1) {
+        let sc = kg_tmp(ctx, nb * 4);
+        if (sc == null) { kg_tmp_release(sums); return -1; }
+        r = kg_scan_basic_f32(ctx, sc, sums, nb);
+        if (r == 0) {
+            let h = kg_args(); kg_arg_buf(h, out); kg_arg_buf(h, sc); kg_arg_u32(h, n);
+            r = ops_run_groups(ctx, ops_prog_scan_add(), h, nb);
+        }
+        kg_tmp_release(sc);
+    }
+    kg_tmp_release(sums);
+    return r;
+}
+
+// ---- histogram of u32 values into `bins` counters (values above bins-1 land in the last bin)
+fn ops_prog_hist() -> *KgProg {
+    if (ops_progs[45] != 0) { return ops_progs[45] as *KgProg; }
+    let p = kb_new("kg_histogram");
+    let data = kb_buf(p, KT_U32, 1); let hist = kb_buf(p, KT_U32, 0); let n = kb_scalar(p, KT_U32); let bins = kb_scalar(p, KT_U32);
+    let i = kb_gid_linear(p);
+    kb_return_if(p, QGE(i, n));
+    let b = kb_min(p, QLD(data, i), QSUB(bins, QU(1)));
+    kb_atomic_add(p, hist, b, QU(1));
+    kb_finish(p);
+    ops_progs[45] = p as int;
+    return p;
+}
+fn kg_histogram_u32(ctx: *KgCtx, hist: *KgBuf, data: *KgBuf, n: int, bins: int) -> int {
+    if (ops_check(hist, bins, "kgpu: histogram buffer too small") != 0 || ops_check(data, n, "kgpu: data too small") != 0) { return -1; }
+    if (bins <= 0) { return -1; }
+    kg_zero_range(hist, 0, bins * 4);
+    let g = kg_args(); kg_arg_buf(g, data); kg_arg_buf(g, hist); kg_arg_u32(g, n); kg_arg_u32(g, bins);
+    let p = ops_prog_hist();
+    return ops_run_groups(ctx, p, g, kg_cdiv(n, p->lx));
+}
+
+// ---- bitonic sort (ascending) of f32 keys
+fn ops_prog_bitonic() -> *KgProg {
+    if (ops_progs[46] != 0) { return ops_progs[46] as *KgProg; }
+    let p = kb_new("kg_bitonic");
+    let d = kb_buf(p, KT_F32, 0); let j = kb_scalar(p, KT_U32); let k = kb_scalar(p, KT_U32); let n = kb_scalar(p, KT_U32);
+    let i = kb_gid_linear(p);
+    kb_return_if(p, QGE(i, n));
+    let l = kb_xor(p, i, j);
+    kb_if(p, kb_gt(p, l, i));
+    let a = QLD(d, i); let b = QLD(d, l);
+    let up = kb_eq(p, kb_and(p, i, k), QU(0));
+    let swap = kb_lor(p, kb_land(p, up, kb_gt(p, a, b)), kb_land(p, kb_lnot(p, up), kb_lt(p, a, b)));
+    kb_if(p, swap); kb_store(p, d, i, b); kb_store(p, d, l, a); kb_endif(p);
+    kb_endif(p);
+    kb_finish(p);
+    ops_progs[46] = p as int;
+    return p;
+}
+fn kg_sort_basic_f32(ctx: *KgCtx, data: *KgBuf, n: int) -> int {
+    if (ops_check(data, n, "kgpu: buffer too small") != 0) { return -1; }
+    if (n < 2) { return 0; }
+    var P = 1;
+    while (P < n) { P = P * 2; }
+    let work = kg_buffer(ctx, P * 4);
+    if (work == null) { return -1; }
+    kg_fill_f32(ctx, work, P, 3.4028234e38);               // padding sorts to the end
+    kg_copy(work, 0, data, 0, n * 4);
+    let p = ops_prog_bitonic();
+    var r = 0;
+    var k = 2;
+    while (k <= P && r == 0) {
+        var j = k / 2;
+        while (j > 0 && r == 0) {
+            let g = kg_args(); kg_arg_buf(g, work); kg_arg_u32(g, j); kg_arg_u32(g, k); kg_arg_u32(g, P);
+            r = ops_run_groups(ctx, p, g, kg_cdiv(P, p->lx));
+            j = j / 2;
+        }
+        k = k * 2;
+    }
+    if (r == 0) { r = kg_copy(data, 0, work, 0, n * 4); }
+    kg_sync(ctx);
+    kg_buffer_free(work);
+    return r;
+}
+
+#undef QI
+#undef QU
+#undef QF
+#undef QADD
+#undef QSUB
+#undef QMUL
+#undef QDIV
+#undef QLT
+#undef QGE
+#undef QLD

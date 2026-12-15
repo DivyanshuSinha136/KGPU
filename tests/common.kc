@@ -1,0 +1,22 @@
+// shared helpers for the kgpu tests
+import "../kgpu.kc";
+
+var t_fail: int;
+var t_pass: int;
+fn t_check(name: *u8, ok: bool) {
+    if (ok) { t_pass++; println("  ok   ", name); }
+    else { t_fail++; println("  FAIL ", name, kg_error()); }
+}
+fn t_near(a: float, b: float, tol: float) -> bool {
+    if (a != a || b != b) { return a != a && b != b; }
+    var d = a - b; if (d < 0.0) { d = 0.0 - d; }
+    var m = b < 0.0 ? 0.0 - b : b; if (m < 1.0) { m = 1.0; }
+    return d <= tol * m;
+}
+var t_seed: int = 12345;
+fn t_rand() -> int { t_seed = (t_seed * 1103515245 + 12345) & 0x7FFFFFFF; return t_seed >> 8; }
+fn t_rf() -> float { return (t_rand() % 100000) as float / 100000.0; }
+fn t_done() -> int {
+    println(t_fail == 0 ? "PASS" : "FAIL", t_pass, "checks passed,", t_fail, "failed");
+    return t_fail == 0 ? 0 : 1;
+}

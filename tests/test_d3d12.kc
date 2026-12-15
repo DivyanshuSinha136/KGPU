@@ -1,0 +1,74 @@
+// Direct3D 12: the HLSL generator and the backend, run against the emulated COM layer (d3d12.kc), which executes dispatches on the CPU
+// interpreter and checks the API usage a real runtime would reject (resource states, root signature shape, constant counts).
+// On Windows the real runtime is exercised by `kgpu selftest -b d3d12` (also on the software WARP adapter).
+import "common.kc";
+import "../tools/cli_checks.kc";
+
+fn has(s: *u8, sub: *u8) -> bool { return strstr(s, sub) != null; }
+
+fn emission() {
+    let p = lin_prog_gemm(0, 1, ACT_GELU, 1); kb_finish(p);
+    let t = kg_emit_hlsl(p);
+    t_check("hlsl declares raw UAV buffers and root constants", has(t, "RWByteAddressBuffer b0 : register(u0);") && has(t, "cbuffer kg_args : register(b0)") && has(t, "uint kg_ngx;"));
+    t_check("hlsl compute entry point", has(t, "[numthreads(16, 16, 1)]") && has(t, "void main(uint3 kg_gid : SV_DispatchThreadID"));
+    t_check("hlsl shared memory and barriers", has(t, "groupshared float sh0[1024];") && has(t, "GroupMemoryBarrierWithGroupSync();"));
+    t_check("hlsl loads and stores through raw buffers", has(t, ".Load((uint)") && has(t, ".Store((uint)") && has(t, "asfloat("));
+    let a = alg_prog_scan_block(KT_I32, 0); kb_finish(a);
+    let h = kg_emit_hlsl(nn_prog_softmax(0, 0));
+    t_check("hlsl exp / log", has(h, "exp(") && has(h, "log("));
+    let at = kg_emit_hlsl(ao_prog());
+    t_check("hlsl signed atomics use a compare-exchange loop", has(at, "InterlockedCompareExchange") && has(at, "InterlockedAdd"));
+    var depth = 0; for (i in 0..strlen(t)) { if (t[i] == '{') { depth++; } if (t[i] == '}') { depth--; } }
+    t_check("braces balance", depth == 0);
+}
+
+fn backend() {
+    var di = -1; for (i in 0..kg_device_count()) { if (kg_device(i)->backend == KG_BE_D3D12) { di = i; } }
+    t_check("the emulated Direct3D 12 device is listed", di >= 0);
+    if (di < 0) { return; }
+    t_check("it is a software adapter and never the default", kg_device(di)->kind == KG_DEV_CPU && kg_best_device(0) != di);
+    let ctx = kg_open(di);
+    t_check("it opens", ctx != null);
+    if (ctx == null) { return; }
+    let h = alloc(4000) as *u32; for (i in 0..1000) { h[i] = (i * 2654435761) as u32; }
+    let b = kg_buffer_from(ctx, h as *u8, 1000); let c = kg_buffer(ctx, 400); let g = alloc(4000) as *u32;
+    kg_copy(c, 0, b, 40, 400); kg_read(c, 0, g as *u8, 400);
+    var bad = 0; for (i in 0..100) { if (g[i] != h[10 + i]) { bad++; } }
+    kg_zero_range(c, 8, 16); kg_read(c, 0, g as *u8, 400); for (i in 2..6) { if (g[i] != 0) { bad++; } } if (g[1] != h[11]) { bad++; }
+    t_check("write, read, copy and zero a buffer", bad == 0);
+    let x = kg_buffer(ctx, 4000); kg_fill_f32(ctx, x, 1000, 3.0); let y = kg_buffer(ctx, 4000); kg_fill_f32(ctx, y, 1000, 1.0); kg_axpy_f32(ctx, y, x, 0.5, 1000);
+    let r = alloc(4000) as *f32; kg_read(y, 0, r as *u8, 4000); bad = 0; for (i in 0..1000) { if (r[i] != 2.5) { bad++; } }
+    t_check("axpy: buffers and scalars reach the shader", bad == 0);
+    let M = 33; let N = 21; let K = 19;
+    let ha = alloc(M * K * 4) as *f32; let hb = alloc(K * N * 4) as *f32; for (i in 0..M * K) { ha[i] = (i % 7) as float - 3.0; } for (i in 0..K * N) { hb[i] = (i % 5) as float - 2.0; }
+    let ba = kg_buffer_from(ctx, ha as *u8, M * K); let bb = kg_buffer_from(ctx, hb as *u8, K * N); let bc = kg_buffer(ctx, M * N * 4);
+    kg_gemm_f32(ctx, bc, ba, bb, M, N, K, 0, 0, 1.0, 0.0);
+    let hc = alloc(M * N * 4) as *f32; kg_read(bc, 0, hc as *u8, M * N * 4);
+    bad = 0; for (i in 0..M) { for (j in 0..N) { var acc = 0.0; for (k in 0..K) { acc += ha[i * K + k] * hb[k * N + j]; } if (!t_near(hc[i * N + j], acc, 1e-4)) { bad++; } } }
+    t_check("GEMM", bad == 0);
+    let sn = 600; let hs = alloc(sn * 4) as *f32; for (i in 0..sn) { hs[i] = ((i * 7919) % 1013) as float - 500.0; }
+    let bs = kg_buffer_from(ctx, hs as *u8, sn); kg_sort_f32(ctx, bs, sn); kg_read(bs, 0, hs as *u8, sn * 4);
+    bad = 0; for (i in 1..sn) { if (hs[i - 1] > hs[i]) { bad++; } }
+    t_check("sort (group-shared memory, barriers, several dispatches)", bad == 0);
+    // 3-dimensional dispatch sizes travel in the root constants
+    let ba2 = kg_buffer(ctx, 4 * 70000); kg_fill_u32(ctx, ba2, 70000, 7);
+    let hh = alloc(4 * 70000) as *u32; kg_read(ba2, 0, hh as *u8, 4 * 70000); bad = 0; for (i in 0..70000) { if (hh[i] != 7) { bad++; } }
+    t_check("a fill larger than 65535 groups folds into a 2D dispatch", bad == 0);
+    kg_sync(ctx);
+    t_check("the emulated runtime saw dispatches and copies", emu_dispatches > 5 && emu_copies > 3);
+    t_check("the emulated runtime recorded no API misuse", emu_errors == 0);
+    // the validator itself: a transition with the wrong StateBefore must be reported
+    let fake = emu_new(8) as *EOb; fake->c = 0x8; fake->d = 1;
+    let bar = alloc(32); memset(bar, 0, 32); kg_w32(bar, 0, 0); kg_w64(bar, 8, fake as int); kg_w32(bar, 16, 0xFFFFFFFF); kg_w32(bar, 20, 0x400); kg_w32(bar, 24, 0x8);
+    let before = emu_errors; emu_Barrier(0, 1, bar as int);
+    t_check("the emulator reports a wrong StateBefore", emu_errors == before + 1);
+    emu_errors = 0;
+    kg_close(ctx);
+}
+
+fn main() -> int {
+    kg_d3d12_use_emulator();
+    emission();
+    backend();
+    return t_done();
+}

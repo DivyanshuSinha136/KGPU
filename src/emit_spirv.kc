@@ -1,0 +1,433 @@
+// emit_spirv.kc -- KGIR to a SPIR-V 1.0 compute shader (Vulkan).
+//
+// Storage buffers use the SPIR-V 1.0 spelling (Uniform storage class + BufferBlock) that every Vulkan 1.0+ driver accepts;
+// scalar arguments travel as push constants; shared arrays are Workgroup variables; mutable locals are Function variables
+// (drivers promote them to registers); control flow is emitted structured (OpSelectionMerge / OpLoopMerge).
+// Author: Divyanshu Sinha (MIT License)
+import "ir.kc";
+
+struct SvE {
+    p: *KgProg,
+    head: *KgWords, entry: *KgWords, exec: *KgWords, annot: *KgWords, types: *KgWords, vars: *KgWords, body: *KgWords,
+    next: int,
+    t_key: int[96], t_id: int[96], nt: int,
+    c_key: int[1024], c_id: int[1024], nc: int,
+    val: int[4096],
+    bi_var: int[4], bi_used: int[4],
+    ext: int, buf_var: int[8], sh_var: int[8], pc_var: int, pc_struct: int,
+    // structured control stack
+    st_kind: int[64], st_a: int[64], st_b: int[64], st_c: int[64], sp: int,
+    void_t: int, fnty: int, ok: int
+}
+
+fn sv_id(e: *SvE) -> int { let i = e->next; e->next++; return i; }
+
+fn sv_op(w: *KgWords, op: int, nwords: int) { kg_wb_put(w, (nwords << 16) | op); }
+fn sv_op1(w: *KgWords, op: int, a: int) { sv_op(w, op, 2); kg_wb_put(w, a); }
+fn sv_op2(w: *KgWords, op: int, a: int, b: int) { sv_op(w, op, 3); kg_wb_put(w, a); kg_wb_put(w, b); }
+fn sv_op3(w: *KgWords, op: int, a: int, b: int, c: int) { sv_op(w, op, 4); kg_wb_put(w, a); kg_wb_put(w, b); kg_wb_put(w, c); }
+fn sv_op4(w: *KgWords, op: int, a: int, b: int, c: int, d: int) { sv_op(w, op, 5); kg_wb_put(w, a); kg_wb_put(w, b); kg_wb_put(w, c); kg_wb_put(w, d); }
+fn sv_op5(w: *KgWords, op: int, a: int, b: int, c: int, d: int, f: int) { sv_op(w, op, 6); kg_wb_put(w, a); kg_wb_put(w, b); kg_wb_put(w, c); kg_wb_put(w, d); kg_wb_put(w, f); }
+fn sv_op6(w: *KgWords, op: int, a: int, b: int, c: int, d: int, f: int, g: int) { sv_op(w, op, 7); kg_wb_put(w, a); kg_wb_put(w, b); kg_wb_put(w, c); kg_wb_put(w, d); kg_wb_put(w, f); kg_wb_put(w, g); }
+
+/// a string operand: bytes packed little endian, NUL terminated, padded to a word
+fn sv_str_words(s: *u8) -> int { return (strlen(s) + 4) / 4; }
+fn sv_put_str(w: *KgWords, s: *u8) {
+    let n = strlen(s);
+    let nw = (n + 4) / 4;
+    for (i in 0..nw) {
+        var v = 0;
+        for (k in 0..4) { let idx = i * 4 + k; if (idx < n) { v = v | (s[idx] << (8 * k)); } }
+        kg_wb_put(w, v);
+    }
+}
+
+fn sv_type_cached(e: *SvE, key: int) -> int {
+    for (i in 0..e->nt) { if (e->t_key[i] == key) { return e->t_id[i]; } }
+    return 0;
+}
+fn sv_type_add(e: *SvE, key: int, id: int) { e->t_key[e->nt] = key; e->t_id[e->nt] = id; e->nt++; }
+
+// type keys: kind << 40 | a << 20 | b
+fn sv_tk(kind: int, a: int, b: int) -> int { return (kind << 40) | (a << 20) | b; }
+
+fn sv_scalar(e: *SvE, t: int) -> int {
+    let key = sv_tk(1, t, 0);
+    let c = sv_type_cached(e, key);
+    if (c != 0) { return c; }
+    let id = sv_id(e);
+    if (t == KT_BOOL) { sv_op1(e->types, 20, id); }
+    else if (t == KT_F32) { sv_op2(e->types, 22, id, 32); }
+    else { sv_op3(e->types, 21, id, 32, t == KT_I32 ? 1 : 0); }
+    sv_type_add(e, key, id);
+    return id;
+}
+fn sv_ptr(e: *SvE, sc: int, pointee: int) -> int {
+    let key = sv_tk(2, sc, pointee);
+    let c = sv_type_cached(e, key);
+    if (c != 0) { return c; }
+    let id = sv_id(e);
+    sv_op3(e->types, 32, id, sc, pointee);
+    sv_type_add(e, key, id);
+    return id;
+}
+fn sv_uvec3(e: *SvE) -> int {
+    let key = sv_tk(3, 0, 0);
+    let c = sv_type_cached(e, key);
+    if (c != 0) { return c; }
+    let id = sv_id(e);
+    sv_op3(e->types, 23, id, sv_scalar(e, KT_U32), 3);
+    sv_type_add(e, key, id);
+    return id;
+}
+
+/// the constant of type t with the given 32-bit pattern (bool: 0 / 1)
+fn sv_const(e: *SvE, t: int, bits: int) -> int {
+    let key = (t << 40) | kg_u32(bits);
+    for (i in 0..e->nc) { if (e->c_key[i] == key) { return e->c_id[i]; } }
+    if (e->nc >= 1024) { kg_set_error("spirv: too many constants"); e->ok = 0; return 0; }
+    let id = sv_id(e);
+    let ty = sv_scalar(e, t);
+    if (t == KT_BOOL) { sv_op2(e->types, bits != 0 ? 41 : 42, ty, id); }
+    else { sv_op3(e->types, 43, ty, id, kg_u32(bits)); }
+    e->c_key[e->nc] = key; e->c_id[e->nc] = id; e->nc++;
+    return id;
+}
+
+/// the runtime-array-of-t block struct used by storage buffers
+fn sv_buf_struct(e: *SvE, t: int) -> int {
+    let key = sv_tk(4, t, 0);
+    let c = sv_type_cached(e, key);
+    if (c != 0) { return c; }
+    let arr = sv_id(e);
+    sv_op2(e->types, 29, arr, sv_scalar(e, t));
+    sv_op3(e->annot, 71, arr, 6, 4);                    // ArrayStride 4
+    let st = sv_id(e);
+    sv_op2(e->types, 30, st, arr);
+    sv_op2(e->annot, 71, st, 3);                        // BufferBlock
+    sv_op4(e->annot, 72, st, 0, 35, 0);                 // member 0 Offset 0
+    sv_type_add(e, key, st);
+    return st;
+}
+
+fn sv_builtin(e: *SvE, which: int) -> int {          // 0 global id, 1 local id, 2 workgroup id, 3 num workgroups
+    if (e->bi_used[which] != 0) { return e->bi_var[which]; }
+    let v = sv_id(e);
+    let pt = sv_ptr(e, 1, sv_uvec3(e));
+    sv_op3(e->types, 59, pt, v, 1);
+    var bi = 28;
+    if (which == 1) { bi = 27; } else if (which == 2) { bi = 26; } else if (which == 3) { bi = 24; }
+    sv_op3(e->annot, 71, v, 11, bi);
+    e->bi_var[which] = v; e->bi_used[which] = 1;
+    return v;
+}
+
+fn sv_glsl(e: *SvE, op: int) -> int {
+    return match (op) {
+        K_SQRT => 31, K_RSQRT => 32, K_SIN => 13, K_COS => 14, K_TAN => 15, K_EXP => 27, K_LOG => 28, K_EXP2 => 29, K_LOG2 => 30,
+        K_FLOOR => 8, K_CEIL => 9, K_TRUNC => 3, K_ROUND => 1, K_TANH => 21, K_ASIN => 16, K_ACOS => 17, K_ATAN => 18, K_POW => 26,
+        K_ATAN2 => 25, K_FMA => 50, _ => 0
+    };
+}
+
+fn sv_arith_op(op: int, t: int) -> int {
+    let f = t == KT_F32;
+    let s = t == KT_I32;
+    if (op == K_ADD) { return f ? 129 : 128; }
+    if (op == K_SUB) { return f ? 131 : 130; }
+    if (op == K_MUL) { return f ? 133 : 132; }
+    if (op == K_DIV) { return f ? 136 : (s ? 135 : 134); }
+    if (op == K_REM) { return f ? 140 : (s ? 138 : 137); }
+    if (op == K_AND) { return 199; }
+    if (op == K_OR) { return 197; }
+    if (op == K_XOR) { return 198; }
+    if (op == K_SHL) { return 196; }
+    if (op == K_SHR) { return s ? 195 : 194; }
+    return 0;
+}
+fn sv_cmp_op(op: int, t: int) -> int {
+    if (t == KT_BOOL) { return op == K_EQ ? 164 : 165; }
+    if (t == KT_F32) {
+        return match (op) { K_EQ => 180, K_NE => 183, K_LT => 184, K_LE => 188, K_GT => 186, _ => 190 };
+    }
+    let s = t == KT_I32;
+    return match (op) { K_EQ => 170, K_NE => 171, K_LT => s ? 177 : 176, K_LE => s ? 179 : 178, K_GT => s ? 173 : 172, _ => s ? 175 : 174 };
+}
+
+fn sv_push_ctl(e: *SvE, kind: int, a: int, b: int, c: int) {
+    e->st_kind[e->sp] = kind; e->st_a[e->sp] = a; e->st_b[e->sp] = b; e->st_c[e->sp] = c; e->sp++;
+}
+fn sv_label(e: *SvE, id: int) { sv_op1(e->body, 248, id); }
+
+/// Emit the shader; returns the words (and their count in `*nwords`), or null on error.
+fn kg_emit_spirv(p: *KgProg, nwords: *int) -> *u32 {
+    let e = alloc(sizeof(SvE)) as *SvE;
+    e->p = p; e->ok = 1; e->next = 1;
+    e->head = kg_wb_new(); e->entry = kg_wb_new(); e->exec = kg_wb_new(); e->annot = kg_wb_new();
+    e->types = kg_wb_new(); e->vars = kg_wb_new(); e->body = kg_wb_new();
+    if (p->n >= 4096) { kg_set_error("spirv: kernel too large"); return null; }
+    // module header pieces
+    sv_op1(e->head, 17, 1);                                           // Capability Shader
+    e->ext = sv_id(e);
+    sv_op(e->head, 11, 2 + sv_str_words("GLSL.std.450")); kg_wb_put(e->head, e->ext); sv_put_str(e->head, "GLSL.std.450");
+    sv_op2(e->head, 14, 0, 1);                                        // Logical, GLSL450
+    e->void_t = sv_id(e); sv_op1(e->types, 19, e->void_t);
+    e->fnty = sv_id(e); sv_op2(e->types, 33, e->fnty, e->void_t);
+    let u32t = sv_scalar(e, KT_U32);
+    // buffers
+    for (i in 0..p->nbuf) {
+        let st = sv_buf_struct(e, p->buf_ty[i]);
+        let v = sv_id(e);
+        sv_op3(e->types, 59, sv_ptr(e, 2, st), v, 2);
+        sv_op3(e->annot, 71, v, 34, 0);                               // DescriptorSet 0
+        sv_op3(e->annot, 71, v, 33, i);                               // Binding i
+        e->buf_var[i] = v;
+    }
+    // push constants
+    if (p->nsc > 0) {
+        var mt: int[16];                                              // make every member type first: sv_scalar writes into the same buffer
+        for (i in 0..p->nsc) { mt[i] = sv_scalar(e, p->sc_ty[i]); }
+        let st = sv_id(e);
+        sv_op(e->types, 30, 2 + p->nsc); kg_wb_put(e->types, st);
+        for (i in 0..p->nsc) { kg_wb_put(e->types, mt[i]); }
+        sv_op2(e->annot, 71, st, 2);                                  // Block
+        for (i in 0..p->nsc) { sv_op4(e->annot, 72, st, i, 35, 4 * i); }
+        let v = sv_id(e);
+        sv_op3(e->types, 59, sv_ptr(e, 9, st), v, 9);
+        e->pc_var = v; e->pc_struct = st;
+    }
+    // shared arrays
+    for (i in 0..p->nsh) {
+        let arr = sv_id(e);
+        let et = sv_scalar(e, p->sh_ty[i]);
+        let lc = sv_const(e, KT_U32, p->sh_len[i]);
+        sv_op3(e->types, 28, arr, et, lc);
+        let v = sv_id(e);
+        sv_op3(e->types, 59, sv_ptr(e, 4, arr), v, 4);
+        e->sh_var[i] = v;
+    }
+    // the function
+    let fn_id = sv_id(e);
+    sv_op4(e->body, 54, e->void_t, fn_id, 0, e->fnty);
+    sv_label(e, sv_id(e));
+    let cu1 = sv_const(e, KT_U32, 1);
+    let cu0 = sv_const(e, KT_U32, 0);
+    for (i in 0..p->n) {
+        let q = &p->ins[i];
+        let op = q->op;
+        let ty = q->ty;
+        if (op == K_BUF || op == K_SHARED) { continue; }
+        let rt = ty == 0 ? 0 : sv_scalar(e, ty);
+        if (op == K_CONST) { e->val[i] = sv_const(e, ty, q->imm); }
+        else if (op == K_PARAM) {
+            let ch = sv_id(e);
+            sv_op4(e->body, 65, sv_ptr(e, 9, rt), ch, e->pc_var, sv_const(e, KT_U32, q->imm));
+            let r = sv_id(e);
+            sv_op3(e->body, 61, rt, r, ch);
+            e->val[i] = r;
+        } else if (op == K_BUILTIN) {
+            let k = q->imm;
+            let which = k / 3;
+            let bv = sv_builtin(e, which);
+            let vec = sv_id(e);
+            sv_op3(e->body, 61, sv_uvec3(e), vec, bv);
+            let r = sv_id(e);
+            sv_op4(e->body, 81, u32t, r, vec, k % 3);
+            e->val[i] = r;
+        } else if (op == K_VAR) {
+            let v = sv_id(e);
+            sv_op3(e->vars, 59, sv_ptr(e, 7, rt), v, 7);
+            sv_op2(e->body, 62, v, e->val[q->a]);
+            e->val[i] = v;
+        } else if (op == K_GET) {
+            let r = sv_id(e);
+            sv_op3(e->body, 61, rt, r, e->val[q->a]);
+            e->val[i] = r;
+        } else if (op == K_SET) { sv_op2(e->body, 62, e->val[q->a], e->val[q->b]); }
+        else if (op >= K_ADD && op <= K_SHR) {
+            let r = sv_id(e);
+            if (op == K_MIN || op == K_MAX) {
+                var g = 0;
+                if (op == K_MIN) { g = ty == KT_F32 ? 37 : (ty == KT_U32 ? 38 : 39); } else { g = ty == KT_F32 ? 40 : (ty == KT_U32 ? 41 : 42); }
+                sv_op6(e->body, 12, rt, r, e->ext, g, e->val[q->a], e->val[q->b]);
+            } else if (op == K_SHL || op == K_SHR) {
+                // shift counts are taken mod 32 (the SPIR-V result is undefined above 31)
+                let m = sv_id(e);
+                sv_op4(e->body, 199, rt, m, e->val[q->b], sv_const(e, ty, 31));
+                sv_op4(e->body, sv_arith_op(op, ty), rt, r, e->val[q->a], m);
+            } else {
+                sv_op4(e->body, sv_arith_op(op, ty), rt, r, e->val[q->a], e->val[q->b]);
+            }
+            e->val[i] = r;
+        } else if (op >= K_EQ && op <= K_GE) {
+            let r = sv_id(e);
+            sv_op4(e->body, sv_cmp_op(op, p->ins[q->a].ty), rt, r, e->val[q->a], e->val[q->b]);
+            e->val[i] = r;
+        } else if (op == K_LAND || op == K_LOR) {
+            let r = sv_id(e);
+            sv_op4(e->body, op == K_LAND ? 167 : 166, rt, r, e->val[q->a], e->val[q->b]);
+            e->val[i] = r;
+        } else if (op == K_LNOT) { let r = sv_id(e); sv_op3(e->body, 168, rt, r, e->val[q->a]); e->val[i] = r; }
+        else if (op == K_NEG) { let r = sv_id(e); sv_op3(e->body, ty == KT_F32 ? 127 : 126, rt, r, e->val[q->a]); e->val[i] = r; }
+        else if (op == K_NOT) { let r = sv_id(e); sv_op3(e->body, 200, rt, r, e->val[q->a]); e->val[i] = r; }
+        else if (op == K_ABS) {
+            if (ty == KT_U32) { e->val[i] = e->val[q->a]; }
+            else { let r = sv_id(e); sv_op5(e->body, 12, rt, r, e->ext, ty == KT_F32 ? 4 : 5, e->val[q->a]); e->val[i] = r; }
+        } else if (op == K_CAST) {
+            let ft = p->ins[q->a].ty;
+            let x = e->val[q->a];
+            let r = sv_id(e);
+            if (ty == KT_BOOL) {
+                if (ft == KT_F32) { sv_op4(e->body, 183, rt, r, x, sv_const(e, KT_F32, 0)); }
+                else { sv_op4(e->body, 171, rt, r, x, sv_const(e, ft, 0)); }
+            } else if (ft == KT_BOOL) {
+                if (ty == KT_F32) { sv_op5(e->body, 169, rt, r, x, sv_const(e, KT_F32, kg_f32bits(1.0)), sv_const(e, KT_F32, 0)); }
+                else { sv_op5(e->body, 169, rt, r, x, sv_const(e, ty, 1), sv_const(e, ty, 0)); }
+            } else if (ty == KT_F32) { sv_op3(e->body, ft == KT_I32 ? 111 : 112, rt, r, x); }
+            else if (ft == KT_F32) { sv_op3(e->body, ty == KT_I32 ? 110 : 109, rt, r, x); }
+            else { sv_op3(e->body, 124, rt, r, x); }
+            e->val[i] = r;
+        } else if (op == K_SELECT) {
+            let r = sv_id(e);
+            sv_op5(e->body, 169, rt, r, e->val[q->a], e->val[q->b], e->val[q->c]);
+            e->val[i] = r;
+        } else if (op == K_BITCAST) {
+            let r = sv_id(e); sv_op3(e->body, 124, rt, r, e->val[q->a]); e->val[i] = r;
+        } else if (op == K_POPC) {
+            let r = sv_id(e); sv_op3(e->body, 205, rt, r, e->val[q->a]); e->val[i] = r;
+        } else if (op == K_CLZ) {
+            // 31 - FindUMsb(x): FindUMsb(0) is -1, so clz(0) = 32
+            let m = sv_id(e); sv_op5(e->body, 12, rt, m, e->ext, 75, e->val[q->a]);
+            let r = sv_id(e); sv_op4(e->body, 130, rt, r, sv_const(e, ty, 31), m);
+            e->val[i] = r;
+        } else if (op == K_CTZ) {
+            let m = sv_id(e); sv_op5(e->body, 12, rt, m, e->ext, 73, e->val[q->a]);
+            let z = sv_id(e); sv_op4(e->body, 170, sv_scalar(e, KT_BOOL), z, e->val[q->a], sv_const(e, ty, 0));
+            let r = sv_id(e); sv_op5(e->body, 169, rt, r, z, sv_const(e, ty, 32), m);
+            e->val[i] = r;
+        } else if (op == K_ISNAN || op == K_ISINF) {
+            let r = sv_id(e); sv_op3(e->body, op == K_ISNAN ? 156 : 157, rt, r, e->val[q->a]); e->val[i] = r;
+        } else if (op == K_SINH || op == K_COSH || op == K_SIGN) {
+            let r = sv_id(e);
+            sv_op5(e->body, 12, rt, r, e->ext, op == K_SINH ? 19 : (op == K_COSH ? 20 : 6), e->val[q->a]);
+            e->val[i] = r;
+        } else if (op == K_FRACT) {
+            let fl = sv_id(e); sv_op5(e->body, 12, rt, fl, e->ext, 8, e->val[q->a]);
+            let d = sv_id(e); sv_op4(e->body, 131, rt, d, e->val[q->a], fl);
+            let r = sv_id(e); sv_op6(e->body, 12, rt, r, e->ext, 37, d, sv_const(e, KT_F32, 0x3f7fffff));
+            e->val[i] = r;
+        } else if (op >= K_SQRT && op <= K_FMA && sv_glsl(e, op) != 0) {
+            let r = sv_id(e);
+            let nargs = op == K_FMA ? 3 : (op == K_POW || op == K_ATAN2 ? 2 : 1);
+            sv_op(e->body, 12, 5 + nargs); kg_wb_put(e->body, rt); kg_wb_put(e->body, r); kg_wb_put(e->body, e->ext); kg_wb_put(e->body, sv_glsl(e, op));
+            kg_wb_put(e->body, e->val[q->a]);
+            if (nargs >= 2) { kg_wb_put(e->body, e->val[q->b]); }
+            if (nargs >= 3) { kg_wb_put(e->body, e->val[q->c]); }
+            e->val[i] = r;
+        } else if (op == K_LOAD || op == K_SLOAD) {
+            let isb = op == K_LOAD;
+            let h = p->ins[q->a].imm;
+            let ch = sv_id(e);
+            if (isb) { sv_op5(e->body, 65, sv_ptr(e, 2, rt), ch, e->buf_var[h], cu0, e->val[q->b]); }
+            else { sv_op4(e->body, 65, sv_ptr(e, 4, rt), ch, e->sh_var[h], e->val[q->b]); }
+            let r = sv_id(e);
+            sv_op3(e->body, 61, rt, r, ch);
+            e->val[i] = r;
+        } else if (op == K_STORE || op == K_SSTORE) {
+            let isb = op == K_STORE;
+            let h = p->ins[q->a].imm;
+            let et = isb ? p->buf_ty[h] : p->sh_ty[h];
+            let ch = sv_id(e);
+            if (isb) { sv_op5(e->body, 65, sv_ptr(e, 2, sv_scalar(e, et)), ch, e->buf_var[h], cu0, e->val[q->b]); }
+            else { sv_op4(e->body, 65, sv_ptr(e, 4, sv_scalar(e, et)), ch, e->sh_var[h], e->val[q->b]); }
+            sv_op2(e->body, 62, ch, e->val[q->c]);
+        } else if (op >= K_ATOM_ADD && op <= K_ATOM_CAS) {
+            let h = p->ins[q->a].imm;
+            let ch = sv_id(e);
+            sv_op5(e->body, 65, sv_ptr(e, 2, rt), ch, e->buf_var[h], cu0, e->val[q->b]);
+            let r = sv_id(e);
+            let sg = ty == KT_I32;
+            if (op == K_ATOM_CAS) {
+                sv_op(e->body, 230, 9);
+                kg_wb_put(e->body, rt); kg_wb_put(e->body, r); kg_wb_put(e->body, ch); kg_wb_put(e->body, cu1); kg_wb_put(e->body, cu0); kg_wb_put(e->body, cu0);
+                kg_wb_put(e->body, e->val[q->d]); kg_wb_put(e->body, e->val[q->c]);
+            } else {
+                var aop = 234;
+                if (op == K_ATOM_MIN) { aop = sg ? 236 : 237; } else if (op == K_ATOM_MAX) { aop = sg ? 238 : 239; }
+                else if (op == K_ATOM_AND) { aop = 240; } else if (op == K_ATOM_OR) { aop = 241; } else if (op == K_ATOM_XOR) { aop = 242; }
+                else if (op == K_ATOM_XCHG) { aop = 229; }
+                sv_op(e->body, aop, 7);
+                kg_wb_put(e->body, rt); kg_wb_put(e->body, r); kg_wb_put(e->body, ch); kg_wb_put(e->body, cu1); kg_wb_put(e->body, cu0); kg_wb_put(e->body, e->val[q->c]);
+            }
+            e->val[i] = r;
+        } else if (op == K_BARRIER) {
+            sv_op3(e->body, 224, sv_const(e, KT_U32, 2), sv_const(e, KT_U32, 2), sv_const(e, KT_U32, 0x148));
+        } else if (op == K_IF) {
+            let th = sv_id(e); let el = sv_id(e); let mg = sv_id(e);
+            sv_op2(e->body, 247, mg, 0);
+            sv_op3(e->body, 250, e->val[q->a], th, el);
+            sv_label(e, th);
+            sv_push_ctl(e, 1, mg, el, 0);
+        } else if (op == K_ELSE) {
+            let t = e->sp - 1;
+            sv_op1(e->body, 249, e->st_a[t]);
+            sv_label(e, e->st_b[t]);
+            e->st_c[t] = 1;
+        } else if (op == K_ENDIF) {
+            let t = e->sp - 1;
+            sv_op1(e->body, 249, e->st_a[t]);
+            if (e->st_c[t] == 0) { sv_label(e, e->st_b[t]); sv_op1(e->body, 249, e->st_a[t]); }
+            sv_label(e, e->st_a[t]);
+            e->sp--;
+        } else if (op == K_LOOP) {
+            let hd = sv_id(e); let bd = sv_id(e); let mg = sv_id(e); let ct = sv_id(e);
+            sv_op1(e->body, 249, hd);
+            sv_label(e, hd);
+            sv_op3(e->body, 246, mg, ct, 0);
+            sv_op1(e->body, 249, bd);
+            sv_label(e, bd);
+            sv_push_ctl(e, 2, hd, mg, ct);
+        } else if (op == K_ENDLOOP) {
+            let t = e->sp - 1;
+            sv_op1(e->body, 249, e->st_c[t]);
+            sv_label(e, e->st_c[t]);
+            sv_op1(e->body, 249, e->st_a[t]);
+            sv_label(e, e->st_b[t]);
+            e->sp--;
+        } else if (op == K_BREAKIF || op == K_RETIF) {
+            let brk = sv_id(e); let aft = sv_id(e);
+            sv_op2(e->body, 247, aft, 0);
+            sv_op3(e->body, 250, e->val[q->a], brk, aft);
+            sv_label(e, brk);
+            if (op == K_RETIF) { sv_op(e->body, 253, 1); }
+            else {
+                var t = e->sp - 1;
+                while (t >= 0 && e->st_kind[t] != 2) { t--; }
+                sv_op1(e->body, 249, e->st_b[t]);
+            }
+            sv_label(e, aft);
+        }
+    }
+    sv_op(e->body, 253, 1);                                           // OpReturn
+    sv_op(e->body, 56, 1);                                            // OpFunctionEnd
+    // entry point + execution mode + interface
+    var nif = 0;
+    for (w in 0..4) { if (e->bi_used[w] != 0) { nif++; } }
+    sv_op(e->entry, 15, 3 + sv_str_words("main") + nif);
+    kg_wb_put(e->entry, 5); kg_wb_put(e->entry, fn_id); sv_put_str(e->entry, "main");
+    for (w in 0..4) { if (e->bi_used[w] != 0) { kg_wb_put(e->entry, e->bi_var[w]); } }
+    sv_op(e->exec, 16, 6); kg_wb_put(e->exec, fn_id); kg_wb_put(e->exec, 17); kg_wb_put(e->exec, p->lx); kg_wb_put(e->exec, p->ly); kg_wb_put(e->exec, p->lz);
+    // the function body goes after its OpLabel: split body into [OpFunction, OpLabel] + variables + rest
+    let out = kg_wb_new();
+    kg_wb_put(out, 0x07230203); kg_wb_put(out, 0x00010000); kg_wb_put(out, 0); kg_wb_put(out, e->next); kg_wb_put(out, 0);
+    let secs = alloc(8 * 6) as *int;
+    secs[0] = e->head as int; secs[1] = e->entry as int; secs[2] = e->exec as int; secs[3] = e->annot as int; secs[4] = e->types as int;
+    for (s in 0..5) { let w = secs[s] as *KgWords; for (k in 0..w->len) { kg_wb_put(out, w->p[k]); } }
+    let fh = 7;
+    for (k in 0..fh) { kg_wb_put(out, e->body->p[k]); }
+    for (k in 0..e->vars->len) { kg_wb_put(out, e->vars->p[k]); }
+    for (k in fh..e->body->len) { kg_wb_put(out, e->body->p[k]); }
+    *nwords = out->len;
+    let res = out->p;
+    return e->ok != 0 ? res : null;
+}

@@ -1,0 +1,205 @@
+// cuda.kc -- the CUDA backend (Linux: libcuda.so.1, Windows: nvcuda.dll), written against the CUDA *driver* API only: the NVIDIA driver
+// is enough, the CUDA toolkit is not needed.  Every KGIR kernel is translated to PTX (emit_ptx.kc) and the driver compiles it for the GPU.
+// With KGPU_CUDA_EMU=1 the same code runs on an emulated driver (ptx_emu.kc) that interprets the PTX: a way to test the PTX generator and
+// this backend on any machine.
+// Author: Divyanshu Sinha (MIT License)
+import "types.kc";
+import "sys.kc";
+import "emit_ptx.kc";
+import "ptx_emu.kc";
+
+var cu_lib: int; var cu_tried: int; var cu_emu: int; var cu_ok: int; var cu_force_emu: int;
+/// use the emulated driver (same as KGPU_CUDA_EMU=1); call before the first kgpu function of the program
+fn kg_cuda_use_emulator() { cu_force_emu = 1; }
+var cu_Init: int; var cu_DeviceGetCount: int; var cu_DeviceGet: int; var cu_DeviceGetName: int; var cu_DeviceGetAttribute: int; var cu_DeviceTotalMem: int;
+var cu_CtxCreate: int; var cu_CtxDestroy: int; var cu_CtxSetCurrent: int; var cu_MemAlloc: int; var cu_MemFree: int;
+var cu_MemcpyHtoD: int; var cu_MemcpyDtoH: int; var cu_MemcpyDtoD: int; var cu_MemsetD8: int;
+var cu_ModuleLoadDataEx: int; var cu_ModuleGetFunction: int; var cu_ModuleUnload: int; var cu_LaunchKernel: int; var cu_CtxSynchronize: int; var cu_GetErrorString: int;
+
+/// load the driver (once); true when the API is available.  KGPU_CUDA_EMU=1 selects the emulated driver instead.
+fn cu_load() -> bool {
+    if (cu_tried != 0) { return cu_ok != 0; }
+    cu_tried = 1;
+    if (kg_env_flag("KGPU_CUDA_EMU") || cu_force_emu != 0) {
+        cu_emu = 1; cu_ok = 1;
+        cu_Init = fnaddr(emu_cuInit); cu_DeviceGetCount = fnaddr(emu_cuDeviceGetCount); cu_DeviceGet = fnaddr(emu_cuDeviceGet); cu_DeviceGetName = fnaddr(emu_cuDeviceGetName);
+        cu_DeviceGetAttribute = fnaddr(emu_cuDeviceGetAttribute); cu_DeviceTotalMem = fnaddr(emu_cuDeviceTotalMem); cu_CtxCreate = fnaddr(emu_cuCtxCreate);
+        cu_CtxDestroy = fnaddr(emu_cuCtxDestroy); cu_CtxSetCurrent = fnaddr(emu_cuCtxSetCurrent); cu_MemAlloc = fnaddr(emu_cuMemAlloc); cu_MemFree = fnaddr(emu_cuMemFree);
+        cu_MemcpyHtoD = fnaddr(emu_cuMemcpyHtoD); cu_MemcpyDtoH = fnaddr(emu_cuMemcpyDtoH); cu_MemcpyDtoD = fnaddr(emu_cuMemcpyDtoD); cu_MemsetD8 = fnaddr(emu_cuMemsetD8);
+        cu_ModuleLoadDataEx = fnaddr(emu_cuModuleLoadData); cu_ModuleGetFunction = fnaddr(emu_cuModuleGetFunction); cu_ModuleUnload = fnaddr(emu_cuModuleUnload);
+        cu_LaunchKernel = fnaddr(emu_cuLaunchKernel); cu_CtxSynchronize = fnaddr(emu_cuCtxSynchronize); cu_GetErrorString = fnaddr(emu_cuGetErrorString);
+        return true;
+    }
+#ifdef __WINDOWS__
+    cu_lib = kg_dl_open("nvcuda.dll");
+#else
+#ifdef __MACOS__
+    cu_lib = 0;
+#else
+    cu_lib = kg_dl_open("libcuda.so.1|libcuda.so");
+#endif
+#endif
+    if (cu_lib == 0) { return false; }
+    cu_Init = kg_dl_sym(cu_lib, "cuInit"); cu_DeviceGetCount = kg_dl_sym(cu_lib, "cuDeviceGetCount"); cu_DeviceGet = kg_dl_sym(cu_lib, "cuDeviceGet");
+    cu_DeviceGetName = kg_dl_sym(cu_lib, "cuDeviceGetName"); cu_DeviceGetAttribute = kg_dl_sym(cu_lib, "cuDeviceGetAttribute"); cu_DeviceTotalMem = kg_dl_sym(cu_lib, "cuDeviceTotalMem_v2");
+    cu_CtxCreate = kg_dl_sym(cu_lib, "cuCtxCreate_v2"); cu_CtxDestroy = kg_dl_sym(cu_lib, "cuCtxDestroy_v2"); cu_CtxSetCurrent = kg_dl_sym(cu_lib, "cuCtxSetCurrent");
+    cu_MemAlloc = kg_dl_sym(cu_lib, "cuMemAlloc_v2"); cu_MemFree = kg_dl_sym(cu_lib, "cuMemFree_v2"); cu_MemcpyHtoD = kg_dl_sym(cu_lib, "cuMemcpyHtoD_v2");
+    cu_MemcpyDtoH = kg_dl_sym(cu_lib, "cuMemcpyDtoH_v2"); cu_MemcpyDtoD = kg_dl_sym(cu_lib, "cuMemcpyDtoD_v2"); cu_MemsetD8 = kg_dl_sym(cu_lib, "cuMemsetD8_v2");
+    cu_ModuleLoadDataEx = kg_dl_sym(cu_lib, "cuModuleLoadDataEx"); cu_ModuleGetFunction = kg_dl_sym(cu_lib, "cuModuleGetFunction"); cu_ModuleUnload = kg_dl_sym(cu_lib, "cuModuleUnload");
+    cu_LaunchKernel = kg_dl_sym(cu_lib, "cuLaunchKernel"); cu_CtxSynchronize = kg_dl_sym(cu_lib, "cuCtxSynchronize"); cu_GetErrorString = kg_dl_sym(cu_lib, "cuGetErrorString");
+    if (cu_Init == 0 || cu_DeviceGetCount == 0 || cu_DeviceGet == 0 || cu_CtxCreate == 0 || cu_MemAlloc == 0 || cu_MemFree == 0 || cu_MemcpyHtoD == 0 || cu_MemcpyDtoH == 0
+        || cu_ModuleLoadDataEx == 0 || cu_ModuleGetFunction == 0 || cu_LaunchKernel == 0 || cu_CtxSynchronize == 0) { cu_lib = 0; return false; }
+    cu_ok = 1;
+    return true;
+}
+
+/// "cuda: <what> failed: <driver text>" into the error string; returns -1
+fn cu_fail(what: *u8, code: int) -> int {
+    let msg = alloc(256) as *u8; memset(msg, 0, 256);
+    if (cu_GetErrorString != 0) {
+        let ps = alloc(16); kg_w64(ps, 0, 0);
+        if (kg_ret32(callp(cu_GetErrorString, code, ps)) == 0 && kg_r64(ps, 0) != 0) { let t = kg_r64(ps, 0) as *u8; let n = strlen(t); memcpy(msg, t, n > 200 ? 200 : n); }
+        free(ps);
+    }
+    kg_set_error(f"cuda: {what} failed (error {code}{msg[0] != 0 ? ": " : ""}{msg})");
+    free(msg);
+    return -1;
+}
+fn cu_attr(dev: int, attr: int) -> int {
+    let t = alloc(16); kg_w64(t, 0, 0);
+    var v = 0;
+    if (kg_ret32(callp(cu_DeviceGetAttribute, t, attr, dev)) == 0) { v = kg_r32(t, 0); }
+    free(t);
+    return v;
+}
+fn cu_make_current(ctx: *KgCtx) { if (cu_emu == 0) { callp(cu_CtxSetCurrent, ctx->impl); } }
+
+fn cu_enumerate() -> int {
+    if (!cu_load()) { return 0; }
+    if (kg_ret32(callp(cu_Init, 0)) != 0) { return 0; }
+    let t = alloc(300); kg_w64(t, 0, 0);
+    if (kg_ret32(callp(cu_DeviceGetCount, t)) != 0) { free(t); return 0; }
+    let n = kg_r32(t, 0);
+    var added = 0;
+    for (i in 0..n) {
+        if (kg_ret32(callp(cu_DeviceGet, t, i)) != 0) { continue; }
+        let dev = kg_r32(t, 0);
+        let d = kg_dev_add(KG_BE_CUDA);
+        if (d == null) { break; }
+        d->h0 = dev; d->local_index = added;
+        memset(t, 0, 256);
+        callp(cu_DeviceGetName, t, 255, dev);
+        kg_dev_name(d, t);
+        d->kind = cu_emu != 0 ? KG_DEV_OTHER : (cu_attr(dev, 18) != 0 ? KG_DEV_INTEGRATED : KG_DEV_DISCRETE);
+        d->vendor = cu_emu != 0 ? 0xE : 0x10DE;
+        d->units = cu_attr(dev, 16);
+        d->max_invocations = cu_attr(dev, 1);
+        for (k in 0..3) { d->max_size[k] = cu_attr(dev, 2 + k); d->max_groups[k] = cu_attr(dev, 5 + k); }
+        d->shared_bytes = cu_attr(dev, 8);
+        d->subgroup = cu_attr(dev, 10);
+        d->mem_bytes = 0;
+        kg_w64(t, 0, 0);
+        if (kg_ret32(callp(cu_DeviceTotalMem, t, dev)) == 0) { d->mem_bytes = kg_r64(t, 0); }
+        d->h1 = cu_attr(dev, 75) * 10 + cu_attr(dev, 76);                // compute capability, e.g. 75
+        added++;
+    }
+    free(t);
+    return added;
+}
+
+fn cu_open(ctx: *KgCtx) -> int {
+    let t = alloc(16); kg_w64(t, 0, 0);
+    let r = kg_ret32(callp(cu_CtxCreate, t, 0, ctx->dev->h0));
+    if (r != 0) { free(t); return cu_fail("cuCtxCreate", r); }
+    ctx->impl = kg_r64(t, 0);
+    free(t);
+    return 0;
+}
+fn cu_close(ctx: *KgCtx) { cu_make_current(ctx); if (ctx->impl != 0) { callp(cu_CtxDestroy, ctx->impl); } }
+
+fn cu_buf_new(ctx: *KgCtx, b: *KgBuf) -> int {
+    cu_make_current(ctx);
+    let t = alloc(16); kg_w64(t, 0, 0);
+    let r = kg_ret32(callp(cu_MemAlloc, t, b->bytes));
+    let ptr = kg_r64(t, 0);
+    free(t);
+    if (r != 0 || ptr == 0) { return cu_fail("cuMemAlloc (out of device memory?)", r); }
+    b->impl = ptr;
+    callp(cu_MemsetD8, ptr, 0, b->bytes);
+    return 0;
+}
+fn cu_buf_free(ctx: *KgCtx, b: *KgBuf) { if (b->impl != 0) { cu_make_current(ctx); callp(cu_MemFree, b->impl); b->impl = 0; } }
+fn cu_buf_write(ctx: *KgCtx, b: *KgBuf, off: int, src: *u8, n: int) -> int {
+    cu_make_current(ctx);
+    let r = kg_ret32(callp(cu_MemcpyHtoD, b->impl + off, src, n));
+    return r == 0 ? 0 : cu_fail("cuMemcpyHtoD", r);
+}
+fn cu_buf_read(ctx: *KgCtx, b: *KgBuf, off: int, dst: *u8, n: int) -> int {
+    cu_make_current(ctx);
+    let r = kg_ret32(callp(cu_MemcpyDtoH, dst, b->impl + off, n));
+    return r == 0 ? 0 : cu_fail("cuMemcpyDtoH", r);
+}
+fn cu_buf_copy(ctx: *KgCtx, d: *KgBuf, doff: int, s: *KgBuf, soff: int, n: int) -> int {
+    cu_make_current(ctx);
+    let r = kg_ret32(callp(cu_MemcpyDtoD, d->impl + doff, s->impl + soff, n));
+    return r == 0 ? 0 : cu_fail("cuMemcpyDtoD", r);
+}
+fn cu_buf_zero(ctx: *KgCtx, b: *KgBuf, off: int, n: int) -> int {
+    cu_make_current(ctx);
+    let r = kg_ret32(callp(cu_MemsetD8, b->impl + off, 0, n));
+    return r == 0 ? 0 : cu_fail("cuMemsetD8", r);
+}
+
+fn cu_kernel_new(ctx: *KgCtx, k: *KgKernel) -> int {
+    cu_make_current(ctx);
+    let p = k->prog;
+    let cc = ctx->dev->h1;
+    let ptx = kg_emit_ptx(p, cc >= 50 ? 50 : 30);
+    let log = alloc(8192) as *u8; memset(log, 0, 8192);
+    let opts = alloc(16); kg_w32(opts, 0, 5); kg_w32(opts, 4, 6);                                   // CU_JIT_ERROR_LOG_BUFFER, ..._SIZE_BYTES
+    let vals = alloc(16); kg_wptr(vals, 0, log); kg_w64(vals, 8, 8191);
+    let t = alloc(16); kg_w64(t, 0, 0);
+    var r = kg_ret32(callp(cu_ModuleLoadDataEx, t, ptx, 2, opts, vals));
+    let mod = kg_r64(t, 0);
+    if (r != 0 || mod == 0) {
+        kg_set_error(log[0] != 0 ? log : "cuda: the driver could not compile the PTX");
+        if (kg_verbose != 0) { eprintf("--- PTX ---\n%s\n", ptx); }
+        free(t); free(opts); free(vals); free(ptx);
+        return -1;
+    }
+    kg_w64(t, 0, 0);
+    r = kg_ret32(callp(cu_ModuleGetFunction, t, mod, p->name));
+    let f = kg_r64(t, 0);
+    free(t); free(opts); free(vals); free(ptx); free(log);
+    if (r != 0 || f == 0) { callp(cu_ModuleUnload, mod); return cu_fail("cuModuleGetFunction", r); }
+    k->impl = f; k->impl2 = mod;
+    return 0;
+}
+fn cu_kernel_free(ctx: *KgCtx, k: *KgKernel) { if (k->impl2 != 0) { cu_make_current(ctx); callp(cu_ModuleUnload, k->impl2); } }
+fn cu_launch(ctx: *KgCtx, k: *KgKernel, a: *KgArgs, gx: int, gy: int, gz: int) -> int {
+    cu_make_current(ctx);
+    let p = k->prog;
+    let np = p->nbuf + p->nsc;
+    let vals = alloc(np * 8 + 16); let ptrs = alloc(np * 8 + 16);
+    for (i in 0..p->nbuf) { kg_w64(vals, i * 8, (a->bufs[i] as *KgBuf)->impl); kg_wptr(ptrs, i * 8, vals + i * 8); }
+    for (i in 0..p->nsc) { kg_w32(vals, (p->nbuf + i) * 8, a->sc[i]); kg_wptr(ptrs, (p->nbuf + i) * 8, vals + (p->nbuf + i) * 8); }
+    let r = kg_ret32(callp(cu_LaunchKernel, k->impl, gx, gy, gz, p->lx, p->ly, p->lz, 0, 0, ptrs, 0));
+    free(vals); free(ptrs);
+    return r == 0 ? 0 : cu_fail("cuLaunchKernel", r);
+}
+fn cu_sync(ctx: *KgCtx) -> int {
+    cu_make_current(ctx);
+    let r = kg_ret32(callp(cu_CtxSynchronize));
+    return r == 0 ? 0 : cu_fail("cuCtxSynchronize", r);
+}
+
+var kg_cuda_backend_obj: KgBackend;
+fn kg_cuda_backend() -> *KgBackend {
+    let b = &kg_cuda_backend_obj;
+    b->id = KG_BE_CUDA; b->name = "cuda";
+    b->enumerate = cu_enumerate; b->open = cu_open; b->close = cu_close;
+    b->buf_new = cu_buf_new; b->buf_free = cu_buf_free; b->buf_write = cu_buf_write; b->buf_read = cu_buf_read;
+    b->buf_copy = cu_buf_copy; b->buf_zero = cu_buf_zero;
+    b->kernel_new = cu_kernel_new; b->kernel_free = cu_kernel_free; b->launch = cu_launch; b->sync = cu_sync;
+    return b;
+}

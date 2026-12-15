@@ -1,0 +1,62 @@
+// d3d12_abi.kc -- GENERATED from the Windows SDK headers (mingw-w64 d3d12.h, dxgi.h, d3dcommon.h) by tools/gen_d3d12_abi.py: COM vtable slots and GUIDs.
+// Do not edit by hand; regenerate with: python3 tools/gen_d3d12_abi.py [include dir]
+
+// ID3D12Device: 44 methods
+const VT_ID3D12Device_CreateCommandQueue = 8;
+const VT_ID3D12Device_CreateCommandAllocator = 9;
+const VT_ID3D12Device_CreateComputePipelineState = 11;
+const VT_ID3D12Device_CreateCommandList = 12;
+const VT_ID3D12Device_CreateRootSignature = 16;
+const VT_ID3D12Device_CreateCommittedResource = 27;
+const VT_ID3D12Device_CreateFence = 36;
+const VT_ID3D12Device_GetDeviceRemovedReason = 37;
+
+// ID3D12CommandQueue: 19 methods
+const VT_ID3D12CommandQueue_ExecuteCommandLists = 10;
+const VT_ID3D12CommandQueue_Signal = 14;
+
+// ID3D12CommandAllocator: 9 methods
+const VT_ID3D12CommandAllocator_Reset = 8;
+
+// ID3D12GraphicsCommandList: 60 methods
+const VT_ID3D12GraphicsCommandList_Close = 9;
+const VT_ID3D12GraphicsCommandList_Reset = 10;
+const VT_ID3D12GraphicsCommandList_ResourceBarrier = 26;
+const VT_ID3D12GraphicsCommandList_SetPipelineState = 25;
+const VT_ID3D12GraphicsCommandList_SetComputeRootSignature = 29;
+const VT_ID3D12GraphicsCommandList_SetComputeRoot32BitConstants = 35;
+const VT_ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView = 41;
+const VT_ID3D12GraphicsCommandList_Dispatch = 14;
+const VT_ID3D12GraphicsCommandList_CopyBufferRegion = 15;
+const VT_ID3D12GraphicsCommandList_ClearState = 11;
+
+// ID3D12Resource: 15 methods
+const VT_ID3D12Resource_Map = 8;
+const VT_ID3D12Resource_Unmap = 9;
+const VT_ID3D12Resource_GetGPUVirtualAddress = 11;
+
+// ID3D12Fence: 11 methods
+const VT_ID3D12Fence_GetCompletedValue = 8;
+const VT_ID3D12Fence_SetEventOnCompletion = 9;
+
+// IDXGIFactory1: 14 methods
+const VT_IDXGIFactory1_EnumAdapters1 = 12;
+
+// IDXGIAdapter1: 11 methods
+const VT_IDXGIAdapter1_GetDesc1 = 10;
+
+// ID3D10Blob: 5 methods
+const VT_ID3D10Blob_GetBufferPointer = 3;
+const VT_ID3D10Blob_GetBufferSize = 4;
+
+const VT_IUnknown_Release = 2;
+
+fn iid_id3d12device() -> *u8 { let g = alloc(16) as *u8; g[0] = 241; g[1] = 25; g[2] = 152; g[3] = 24; g[4] = 182; g[5] = 29; g[6] = 87; g[7] = 75; g[8] = 190; g[9] = 84; g[10] = 24; g[11] = 33; g[12] = 51; g[13] = 155; g[14] = 133; g[15] = 247; return g; }
+fn iid_id3d12commandqueue() -> *u8 { let g = alloc(16) as *u8; g[0] = 166; g[1] = 112; g[2] = 200; g[3] = 14; g[4] = 126; g[5] = 93; g[6] = 34; g[7] = 76; g[8] = 140; g[9] = 252; g[10] = 91; g[11] = 170; g[12] = 224; g[13] = 118; g[14] = 22; g[15] = 237; return g; }
+fn iid_id3d12commandallocator() -> *u8 { let g = alloc(16) as *u8; g[0] = 228; g[1] = 222; g[2] = 2; g[3] = 97; g[4] = 89; g[5] = 175; g[6] = 9; g[7] = 75; g[8] = 185; g[9] = 153; g[10] = 180; g[11] = 77; g[12] = 115; g[13] = 240; g[14] = 155; g[15] = 36; return g; }
+fn iid_id3d12graphicscommandlist() -> *u8 { let g = alloc(16) as *u8; g[0] = 15; g[1] = 13; g[2] = 22; g[3] = 91; g[4] = 27; g[5] = 172; g[6] = 133; g[7] = 65; g[8] = 139; g[9] = 168; g[10] = 179; g[11] = 174; g[12] = 66; g[13] = 165; g[14] = 164; g[15] = 85; return g; }
+fn iid_id3d12fence() -> *u8 { let g = alloc(16) as *u8; g[0] = 207; g[1] = 61; g[2] = 117; g[3] = 10; g[4] = 216; g[5] = 196; g[6] = 145; g[7] = 75; g[8] = 173; g[9] = 246; g[10] = 190; g[11] = 90; g[12] = 96; g[13] = 217; g[14] = 90; g[15] = 118; return g; }
+fn iid_id3d12resource() -> *u8 { let g = alloc(16) as *u8; g[0] = 190; g[1] = 66; g[2] = 100; g[3] = 105; g[4] = 46; g[5] = 167; g[6] = 89; g[7] = 64; g[8] = 188; g[9] = 121; g[10] = 91; g[11] = 92; g[12] = 152; g[13] = 4; g[14] = 15; g[15] = 173; return g; }
+fn iid_id3d12rootsignature() -> *u8 { let g = alloc(16) as *u8; g[0] = 102; g[1] = 107; g[2] = 74; g[3] = 197; g[4] = 223; g[5] = 114; g[6] = 232; g[7] = 78; g[8] = 139; g[9] = 229; g[10] = 169; g[11] = 70; g[12] = 161; g[13] = 66; g[14] = 146; g[15] = 20; return g; }
+fn iid_id3d12pipelinestate() -> *u8 { let g = alloc(16) as *u8; g[0] = 243; g[1] = 48; g[2] = 90; g[3] = 118; g[4] = 36; g[5] = 246; g[6] = 111; g[7] = 76; g[8] = 168; g[9] = 40; g[10] = 172; g[11] = 233; g[12] = 72; g[13] = 98; g[14] = 36; g[15] = 69; return g; }
+fn iid_idxgifactory1() -> *u8 { let g = alloc(16) as *u8; g[0] = 120; g[1] = 174; g[2] = 10; g[3] = 119; g[4] = 111; g[5] = 242; g[6] = 186; g[7] = 77; g[8] = 168; g[9] = 41; g[10] = 37; g[11] = 60; g[12] = 131; g[13] = 209; g[14] = 179; g[15] = 135; return g; }

@@ -1,0 +1,60 @@
+// KGIR builder and validator: everything that must be rejected is rejected, and the listing / hash behave.
+import "common.kc";
+
+fn rejects(p: *KgProg) -> bool { return kb_finish(p) != 0 && p->err != null; }
+
+fn main() -> int {
+    // type mismatch
+    var p = kb_new("bad1"); var b = kb_buf(p, KT_F32, 0);
+    kb_store(p, b, kb_u32(p, 0), kb_i32(p, 1));
+    t_check("storing an i32 into an f32 buffer is rejected", rejects(p));
+    // mixed operand types
+    p = kb_new("bad2");
+    kb_add(p, kb_i32(p, 1), kb_f32(p, 1.0));
+    t_check("i32 + f32 is rejected", rejects(p));
+    // store into a read-only buffer
+    p = kb_new("bad3"); b = kb_buf(p, KT_F32, 1);
+    kb_store(p, b, kb_u32(p, 0), kb_f32(p, 1.0));
+    t_check("store into a read-only buffer is rejected", rejects(p));
+    // unbalanced
+    p = kb_new("bad4"); kb_if(p, kb_bool(p, 1));
+    t_check("an if without endif is rejected", rejects(p));
+    // value used outside its scope
+    p = kb_new("bad5"); kb_if(p, kb_bool(p, 1)); let inner = kb_i32(p, 5); kb_endif(p); kb_add(p, inner, kb_i32(p, 1));
+    t_check("a value used after its if is rejected", rejects(p));
+    // break outside a loop
+    p = kb_new("bad6"); kb_break_if(p, kb_bool(p, 1));
+    t_check("break_if outside a loop is rejected", rejects(p));
+    // atomics on floats
+    p = kb_new("bad7"); b = kb_buf(p, KT_F32, 0); kb_atomic_add(p, b, kb_u32(p, 0), kb_f32(p, 1.0));
+    t_check("atomics on f32 buffers are rejected", rejects(p));
+    // too much shared memory
+    p = kb_new("bad8"); kb_shared(p, KT_F32, 100000);
+    t_check("shared memory over 32 KiB is rejected", rejects(p));
+    // work-group too big
+    p = kb_new("bad9"); kb_local_size(p, 64, 64, 1);
+    t_check("a work-group over 1024 invocations is rejected", rejects(p));
+    // too many buffers
+    p = kb_new("bad10"); for (i in 0..9) { kb_buf(p, KT_F32, 0); }
+    t_check("more than 8 buffers is rejected", rejects(p));
+    // a good program: listing, links and a stable hash
+    p = kb_new("good"); b = kb_buf(p, KT_I32, 0); let i = kb_gid(p, 0);
+    kb_if(p, kb_lt(p, i, kb_u32(p, 10))); kb_store(p, b, i, kb_cast(p, KT_I32, i)); kb_else(p); kb_store(p, b, i, kb_i32(p, -1)); kb_endif(p);
+    kg_clear_error();
+    t_check("a valid program passes", kb_finish(p) == 0 && kg_error()[0] == 0);
+    let q = kb_new("good"); b = kb_buf(q, KT_I32, 0); let j = kb_gid(q, 0);
+    kb_if(q, kb_lt(q, j, kb_u32(q, 10))); kb_store(q, b, j, kb_cast(q, KT_I32, j)); kb_else(q); kb_store(q, b, j, kb_i32(q, -1)); kb_endif(q);
+    kb_finish(q);
+    t_check("identical programs hash identically", p->hash == q->hash);
+    let r = kb_new("good"); b = kb_buf(r, KT_I32, 0); let k = kb_gid(r, 0);
+    kb_if(r, kb_lt(r, k, kb_u32(r, 11))); kb_store(r, b, k, kb_cast(r, KT_I32, k)); kb_else(r); kb_store(r, b, k, kb_i32(r, -1)); kb_endif(r);
+    kb_finish(r);
+    t_check("different programs hash differently", p->hash != r->hash);
+    t_check("else/endif links are resolved", p->ins[p->n - 1].op == K_ENDIF);
+    // generated code of every dialect mentions the entry point
+    let ocl = kg_emit_c(p, KG_C_OPENCL); let msl = kg_emit_c(p, KG_C_MSL);
+    t_check("OpenCL C and MSL are generated", strlen(ocl) > 50 && strlen(msl) > 50);
+    var nw = 0; let sp = kg_emit_spirv(p, &nw);
+    t_check("SPIR-V is generated with the right magic number", sp != null && sp[0] == 0x07230203 && nw > 20);
+    return t_done();
+}

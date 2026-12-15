@@ -1,0 +1,76 @@
+import "../kgpu.kc";
+fn rnd01() -> float { return (rand() % 10000) as float / 10000.0; }
+fn check(name: *u8, ok: bool) -> int { println(ok ? "  ok  " : "  FAIL", name); return ok ? 0 : 1; }
+fn near(a: float, b: float, tol: float) -> bool { var d = a - b; if (d < 0.0) { d = 0.0 - d; } var m = fabs(b); if (m < 1.0) { m = 1.0; } return d <= tol * m; }
+fn run(ctx: *KgCtx) -> int {
+    var bad = 0;
+    let N = 5000;
+    let hx = alloc(N * 4) as *f32; let hy = alloc(N * 4) as *f32; let ho = alloc(N * 4) as *f32;
+    for (i in 0..N) { hx[i] = rnd01() - 0.5; hy[i] = rnd01() + 0.5; }
+    let x = kg_buffer_from(ctx, hx as *u8, N); let y = kg_buffer_from(ctx, hy as *u8, N); let o = kg_buffer(ctx, N * 4);
+    kg_add_f32(ctx, o, x, y, N); kg_read(o, 0, ho as *u8, N * 4);
+    var e = 0; for (i in 0..N) { if (!near(ho[i], hx[i] + hy[i], 1e-5)) { e++; } } bad += check("add", e == 0);
+    kg_unary_f32(ctx, OPU_SIGMOID, o, x, N); kg_read(o, 0, ho as *u8, N * 4);
+    e = 0; for (i in 0..N) { if (!near(ho[i], 1.0 / (1.0 + exp(0.0 - hx[i])), 1e-4)) { e++; } } bad += check("sigmoid", e == 0);
+    var s = 0.0; for (i in 0..N) { s += hx[i]; }
+    bad += check("sum", near(kg_sum_f32(ctx, x, N), s, 1e-3));
+    var mn = 9.0; var mxv = -9.0; for (i in 0..N) { if (hx[i] < mn) { mn = hx[i]; } if (hx[i] > mxv) { mxv = hx[i]; } }
+    bad += check("min/max", near(kg_min_f32(ctx, x, N), mn, 1e-6) && near(kg_max_f32(ctx, x, N), mxv, 1e-6));
+    var d = 0.0; for (i in 0..N) { d += hx[i] * hy[i]; }
+    bad += check("dot", near(kg_dot_f32(ctx, x, y, N), d, 1e-3));
+    // matmul 37x29 * 29x41
+    let M = 37; let K = 29; let Nn = 41;
+    let ha = alloc(M * K * 4) as *f32; let hb = alloc(K * Nn * 4) as *f32; let hc = alloc(M * Nn * 4) as *f32;
+    for (i in 0..M*K) { ha[i] = rnd01() - 0.5; } for (i in 0..K*Nn) { hb[i] = rnd01() - 0.5; }
+    let a = kg_buffer_from(ctx, ha as *u8, M * K); let b = kg_buffer_from(ctx, hb as *u8, K * Nn); let c = kg_buffer(ctx, M * Nn * 4);
+    kg_matmul_f32(ctx, c, a, b, M, Nn, K); kg_read(c, 0, hc as *u8, M * Nn * 4);
+    e = 0;
+    for (r in 0..M) { for (q in 0..Nn) { var acc = 0.0; for (t in 0..K) { acc += ha[r*K+t] * hb[t*Nn+q]; } if (!near(hc[r*Nn+q], acc, 1e-4)) { e++; } } }
+    bad += check("matmul", e == 0);
+    // transpose 37x29
+    let t = kg_buffer(ctx, M * K * 4); kg_transpose_f32(ctx, t, a, M, K); kg_read(t, 0, hc as *u8, M * K * 4);
+    e = 0; for (r in 0..M) { for (q in 0..K) { if (hc[q*M+r] != ha[r*K+q]) { e++; } } }
+    bad += check("transpose", e == 0);
+    // softmax 7 rows x 300 cols
+    let R = 7; let C = 300;
+    let hs = alloc(R * C * 4) as *f32; for (i in 0..R*C) { hs[i] = (rnd01() - 0.5) * 8.0; }
+    let sb = kg_buffer_from(ctx, hs as *u8, R * C); let so = kg_buffer(ctx, R * C * 4);
+    kg_softmax_f32(ctx, so, sb, R, C); let hso = alloc(R * C * 4) as *f32; kg_read(so, 0, hso as *u8, R * C * 4);
+    e = 0; for (r in 0..R) { var sm = 0.0; var mm = -99.0; for (q in 0..C) { if (hs[r*C+q] > mm) { mm = hs[r*C+q]; } } var den = 0.0; for (q in 0..C) { den += exp(hs[r*C+q] - mm); }
+        for (q in 0..C) { sm += hso[r*C+q]; if (!near(hso[r*C+q], exp(hs[r*C+q] - mm) / den, 1e-3)) { e++; } } if (!near(sm, 1.0, 1e-3)) { e++; } }
+    bad += check("softmax", e == 0);
+    // scan of 1000 values
+    let SN = 1000; let hsc = alloc(SN * 4) as *f32; for (i in 0..SN) { hsc[i] = rnd01(); }
+    let sc = kg_buffer_from(ctx, hsc as *u8, SN); let sco = kg_buffer(ctx, SN * 4); kg_scan_f32(ctx, sco, sc, SN);
+    let hsco = alloc(SN * 4) as *f32; kg_read(sco, 0, hsco as *u8, SN * 4);
+    e = 0; var run_s = 0.0; for (i in 0..SN) { run_s += hsc[i]; if (!near(hsco[i], run_s, 1e-3)) { e++; } }
+    bad += check("scan", e == 0);
+    // histogram
+    let HN = 3000; let hd = alloc(HN * 4) as *u32; for (i in 0..HN) { hd[i] = rand() % 20; }
+    let db = kg_buffer_from(ctx, hd as *u8, HN); let hb2 = kg_buffer(ctx, 16 * 4); kg_histogram_u32(ctx, hb2, db, HN, 16);
+    let hh = alloc(64) as *u32; kg_read(hb2, 0, hh as *u8, 64);
+    var cnt = alloc(128) as *int; for (i in 0..16) { cnt[i] = 0; } for (i in 0..HN) { var q = hd[i]; if (q > 15) { q = 15; } cnt[q]++; }
+    e = 0; for (i in 0..16) { if (hh[i] != cnt[i]) { e++; } }
+    bad += check("histogram (atomics)", e == 0);
+    // sort 1000
+    let ss = alloc(SN * 4) as *f32; for (i in 0..SN) { ss[i] = rnd01() * 100.0 - 50.0; }
+    let sbuf = kg_buffer_from(ctx, ss as *u8, SN); kg_sort_f32(ctx, sbuf, SN); kg_read(sbuf, 0, ss as *u8, SN * 4);
+    e = 0; for (i in 1..SN) { if (ss[i-1] > ss[i]) { e++; } }
+    bad += check("sort", e == 0);
+    if (kg_error()[0] != 0) { println("  last error:", kg_error()); }
+    return bad;
+}
+fn main(argc: int, argv: **u8) -> int {
+    var total = 0;
+    for (d in 0..kg_device_count()) {
+        let ctx = kg_open(d);
+        if (ctx == null) { println("device", d, "open failed:", kg_error()); total++; continue; }
+        println("==", kg_describe(ctx));
+        let t0 = kg_now();
+        total += run(ctx);
+        println("  time", kg_now() - t0, "s, oob", ctx->oob);
+        kg_close(ctx);
+    }
+    println(total == 0 ? "ALL PASSED" : "FAILURES");
+    return total;
+}

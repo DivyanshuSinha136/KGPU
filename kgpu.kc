@@ -1,0 +1,18 @@
+// kgpu -- a GPU compute library written in KingCobra.   Author: Divyanshu Sinha (MIT License)
+//
+//   import "kgpu.kc";
+//
+// One kernel language (KGIR, built with kb_* calls), one API, every GPU: Vulkan (Linux, Windows, macOS via MoltenVK),
+// OpenCL (Linux, Windows, macOS), Metal (macOS) and an always-present CPU interpreter that doubles as a bounds-checking validator.
+// Driver libraries are loaded at run time; with no GPU the CPU device runs the same kernels.
+// See docs/KGPU.md.
+#define KG_WITH_VULKAN 1
+#ifdef __MACOS__
+#define KG_WITH_METAL 1
+#endif
+import "src/tensor.kc";
+import "src/emit_ptx.kc";
+import "src/emit_hlsl.kc";
+import "src/gfx.kc";
+
+var KGPU_VERSION: *u8 = "2.3.0";

@@ -1,0 +1,128 @@
+// sys.kc -- the operating-system layer of kgpu: loading driver libraries at run time and a clock.
+//
+// kgpu never links against a GPU driver.  It looks the driver up when the program runs (dlopen / LoadLibrary) and calls the
+// functions through their addresses, so a program built once runs with whichever drivers the machine has -- or none at all.
+// (kcs builds a dynamically linked executable as soon as a program imports dlopen / LoadLibrary.)
+// Author: Divyanshu Sinha (MIT License)
+import "util.kc";
+
+#ifdef __WINDOWS__
+extern fn LoadLibraryA(name: *u8) -> int from "kernel32.dll";
+extern fn GetProcAddress(h: int, name: *u8) -> int from "kernel32.dll";
+extern fn GetEnvironmentVariableA(name: *u8, buf: *u8, n: int) -> int from "kernel32.dll";
+fn kg_os_open(name: *u8) -> int { return LoadLibraryA(name); }
+fn kg_os_sym(h: int, name: *u8) -> int { return GetProcAddress(h, name); }
+fn kg_os_name() -> *u8 { return "windows"; }
+fn kg_getenv(name: *u8) -> *u8 {
+    let buf = alloc(1024);
+    let n = GetEnvironmentVariableA(name, buf, 1023) & 0xFFFFFFFF;
+    if (n == 0 || n > 1023) { free(buf); return null; }
+    return buf;
+}
+#else
+#ifdef __MACOS__
+extern fn dlopen(name: *u8, flags: int) -> int;
+extern fn dlsym(h: int, name: *u8) -> int;
+extern fn getenv(name: *u8) -> *u8;
+fn kg_os_open(name: *u8) -> int { return dlopen(name, 2); }
+fn kg_os_sym(h: int, name: *u8) -> int { return dlsym(h, name); }
+fn kg_os_name() -> *u8 { return "macos"; }
+fn kg_getenv(name: *u8) -> *u8 { return getenv(name); }
+#else
+extern fn dlopen(name: *u8, flags: int) -> int from "libdl.so.2";
+extern fn dlsym(h: int, name: *u8) -> int from "libdl.so.2";
+extern fn getenv(name: *u8) -> *u8 from "libc.so.6";
+fn kg_os_open(name: *u8) -> int { return dlopen(name, 2); }
+fn kg_os_sym(h: int, name: *u8) -> int { return dlsym(h, name); }
+fn kg_os_name() -> *u8 { return "linux"; }
+fn kg_getenv(name: *u8) -> *u8 { return getenv(name); }
+#endif
+#endif
+
+/// Try each name of `names` (separated by '|') until one loads; returns the library handle or 0.
+fn kg_dl_open(names: *u8) -> int {
+    let n = strlen(names);
+    var start = 0;
+    for (i in 0..n + 1) {
+        if (i == n || names[i] == '|') {
+            if (i > start) {
+                let one = alloc(i - start + 1);
+                memcpy(one, names + start, i - start);
+                let h = kg_os_open(one);
+                free(one);
+                if (h != 0) { return h; }
+            }
+            start = i + 1;
+        }
+    }
+    return 0;
+}
+
+fn kg_dl_sym(h: int, name: *u8) -> int { if (h == 0) { return 0; } return kg_os_sym(h, name); }
+
+/// seconds on a monotonic clock
+#ifdef __WINDOWS__
+// GetTickCount64 (what clock() uses on Windows) ticks every ~15.6 ms: far too coarse to time a kernel
+extern fn QueryPerformanceCounter(p: *int) -> int from "kernel32.dll";
+extern fn QueryPerformanceFrequency(p: *int) -> int from "kernel32.dll";
+var kg_qpf: int;
+fn kg_now() -> float {
+    var c: int[2];
+    if (kg_qpf == 0) { QueryPerformanceFrequency(&c[0]); kg_qpf = c[0]; if (kg_qpf <= 0) { kg_qpf = -1; } }
+    if (kg_qpf > 0) { QueryPerformanceCounter(&c[0]); return (c[0] as float) / (kg_qpf as float); }
+    return clock();
+}
+#else
+fn kg_now() -> float { return clock(); }
+#endif
+
+/// does the environment variable `name` equal "1" / "true"?
+fn kg_env_flag(name: *u8) -> bool {
+    let v = kg_getenv(name);
+    if (v == null) { return false; }
+    return v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y';
+}
+
+// ---- writing a file (used by the tools and examples)
+#ifdef __WINDOWS__
+extern fn fopen(path: *u8, mode: *u8) -> *u8 from "msvcrt.dll";
+extern fn fwrite(p: *u8, size: int, n: int, f: *u8) -> int from "msvcrt.dll";
+extern fn fclose(f: *u8) -> int from "msvcrt.dll";
+extern fn fread(p: *u8, size: int, n: int, f: *u8) -> int from "msvcrt.dll";
+#else
+#ifdef __MACOS__
+extern fn fopen(path: *u8, mode: *u8) -> *u8;
+extern fn fwrite(p: *u8, size: int, n: int, f: *u8) -> int;
+extern fn fclose(f: *u8) -> int;
+extern fn fread(p: *u8, size: int, n: int, f: *u8) -> int;
+#else
+extern fn fopen(path: *u8, mode: *u8) -> *u8 from "libc.so.6";
+extern fn fwrite(p: *u8, size: int, n: int, f: *u8) -> int from "libc.so.6";
+extern fn fclose(f: *u8) -> int from "libc.so.6";
+extern fn fread(p: *u8, size: int, n: int, f: *u8) -> int from "libc.so.6";
+#endif
+#endif
+fn kg_save_file(path: *u8, data: *u8, n: int) -> bool {
+    let f = fopen(path, "wb");
+    if (f == null) { return false; }
+    let w = fwrite(data, 1, n, f);
+    fclose(f);
+    return w == n;
+}
+
+/// the whole file as a new NUL-terminated block (free it with free()), or null when it cannot be read
+fn kg_read_file(path: *u8) -> *u8 {
+    let f = fopen(path, "rb");
+    if (f == null) { return null; }
+    var cap = 65536; var n = 0;
+    var buf = alloc(cap + 1) as *u8;
+    while (true) {
+        if (n == cap) { let nb = alloc(cap * 2 + 1) as *u8; memcpy(nb, buf, n); free(buf); buf = nb; cap = cap * 2; }
+        let r = fread(buf + n, 1, cap - n, f);
+        if (r <= 0) { break; }
+        n += r;
+    }
+    fclose(f);
+    buf[n] = 0;
+    return buf;
+}

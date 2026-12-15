@@ -1,0 +1,106 @@
+// util.kc -- small helpers shared by every part of kgpu: byte access, f32 bit tricks, a string builder.
+// Author: Divyanshu Sinha (MIT License)
+
+// ---- raw memory access at byte offsets (all little endian, the only byte order kcs targets)
+fn kg_r8(p: *u8, off: int) -> int { return p[off]; }
+fn kg_r32(p: *u8, off: int) -> int { return *((p + off) as *u32) as int; }
+fn kg_r64(p: *u8, off: int) -> int { return *((p + off) as *int); }
+fn kg_w8(p: *u8, off: int, v: int) { p[off] = v as u8; }
+fn kg_w32(p: *u8, off: int, v: int) { *((p + off) as *u32) = v as u32; }
+fn kg_w64(p: *u8, off: int, v: int) { *((p + off) as *int) = v; }
+fn kg_wptr(p: *u8, off: int, v: *u8) { *((p + off) as *int) = v as int; }
+/// a zeroed scratch block (alloc() memory is zeroed)
+fn kg_zalloc(n: int) -> *u8 { return alloc(n); }
+
+// ---- f32 helpers: kcs computes in double, f32 is a storage type, so these round and reinterpret exactly
+fn kg_f32bits(x: float) -> int { var f: f32 = x; return *(&f as *u32) as int; }
+fn kg_bitsf32(b: int) -> float { var u: u32 = b as u32; return *(&u as *f32); }
+fn kg_rnd32(x: float) -> float { var f: f32 = x; return f; }
+
+/// sign-extend / zero-extend the low 32 bits
+fn kg_s32(x: int) -> int { return ((x & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000; }
+fn kg_u32(x: int) -> int { return x & 0xFFFFFFFF; }
+/// a C `int` result of a driver call (rax carries garbage in its upper half)
+fn kg_ret32(x: int) -> int { return kg_s32(x); }
+
+fn kg_min(a: int, b: int) -> int { return a < b ? a : b; }
+fn kg_max(a: int, b: int) -> int { return a > b ? a : b; }
+fn kg_cdiv(a: int, b: int) -> int { return (a + b - 1) / b; }
+
+// ---- a growable string builder
+struct KgSb { p: *u8, len: int, cap: int }
+
+fn kg_sb_new() -> *KgSb {
+    let s = alloc(sizeof(KgSb)) as *KgSb;
+    s->cap = 256; s->p = alloc(s->cap); s->len = 0;
+    return s;
+}
+fn kg_sb_grow(s: *KgSb, extra: int) {
+    if (s->len + extra + 1 <= s->cap) { return; }
+    var nc = s->cap * 2;
+    while (nc < s->len + extra + 1) { nc = nc * 2; }
+    let np = alloc(nc);
+    memcpy(np, s->p, s->len);
+    free(s->p);
+    s->p = np; s->cap = nc;
+}
+fn kg_sb_s(s: *KgSb, t: *u8) { let n = strlen(t); kg_sb_grow(s, n); memcpy(s->p + s->len, t, n); s->len = s->len + n; s->p[s->len] = 0; }
+fn kg_sb_c(s: *KgSb, c: int) { kg_sb_grow(s, 1); s->p[s->len] = c as u8; s->len++; s->p[s->len] = 0; }
+fn kg_sb_i(s: *KgSb, v: int) { let t = itoa(v); kg_sb_s(s, t); free(t); }
+fn kg_sb_nl(s: *KgSb, depth: int) { kg_sb_c(s, '\n'); for (i in 0..depth) { kg_sb_s(s, "    "); } }
+fn kg_sb_str(s: *KgSb) -> *u8 { return s->p; }
+
+// ---- a growable word buffer (SPIR-V sections, command data)
+struct KgWords { p: *u32, len: int, cap: int }
+fn kg_wb_new() -> *KgWords {
+    let w = alloc(sizeof(KgWords)) as *KgWords;
+    w->cap = 256; w->p = alloc(w->cap * 4) as *u32; w->len = 0;
+    return w;
+}
+fn kg_wb_put(w: *KgWords, v: int) {
+    if (w->len + 1 > w->cap) {
+        let nc = w->cap * 2;
+        let np = alloc(nc * 4) as *u32;
+        memcpy(np as *u8, w->p as *u8, w->len * 4);
+        free(w->p as *u8);
+        w->p = np; w->cap = nc;
+    }
+    w->p[w->len] = v as u32; w->len++;
+}
+
+// ---- diagnostics: the library never aborts, it records the last error and returns a failure value
+var kg_last_error: *u8;
+var kg_error_total: int;
+var kg_verbose: int;
+fn kg_set_error(msg: *u8) {
+    kg_last_error = msg; kg_error_total++;
+    if (kg_verbose != 0) { eprintf("kgpu: %s\n", msg); }
+}
+fn kg_error() -> *u8 { return kg_last_error == null ? "" : kg_last_error; }
+fn kg_clear_error() { kg_last_error = null; }
+fn kg_set_verbose(v: int) { kg_verbose = v; }
+
+/// fixed-point text with d decimals ("12.35"), right-aligned to width w when w > 0
+fn kg_fixed(x: float, d: int, w: int) -> *u8 {
+    let s = kg_sb_new();
+    var v = x; var neg = false;
+    if (v != v) { kg_sb_s(s, "nan"); }
+    else {
+        if (v < 0.0) { neg = true; v = 0.0 - v; }
+        if (v > 1.0e15) { kg_sb_s(s, "inf"); }
+        else {
+            var scale = 1; for (i in 0..d) { scale = scale * 10; }
+            let r = (v * scale as float + 0.5) as int;
+            if (neg) { kg_sb_c(s, '-'); }
+            kg_sb_i(s, r / scale);
+            if (d > 0) { kg_sb_c(s, '.'); let fr = r % scale; var dv = scale / 10; while (dv > 0) { kg_sb_i(s, (fr / dv) % 10); dv = dv / 10; } }
+        }
+    }
+    let pad = w - s->len;
+    if (pad <= 0) { return kg_sb_str(s); }
+    let o = kg_sb_new(); for (i in 0..pad) { kg_sb_c(o, ' '); } kg_sb_s(o, kg_sb_str(s));
+    return kg_sb_str(o);
+}
+
+fn kg_r16(p: *u8, off: int) -> int { return (*((p + off) as *u8) as int) | ((*((p + off + 1) as *u8) as int) << 8); }
+fn kg_w16(p: *u8, off: int, v: int) { *((p + off) as *u8) = (v & 255) as u8; *((p + off + 1) as *u8) = ((v >> 8) & 255) as u8; }

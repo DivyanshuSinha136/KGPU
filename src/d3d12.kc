@@ -1,0 +1,482 @@
+// d3d12.kc -- the Direct3D 12 backend (Windows).  Compute only: kernels become HLSL (emit_hlsl.kc), are compiled with d3dcompiler_47.dll to
+// shader model 5.0 and run as compute pipelines.  Buffers are committed resources in a default heap bound as root UAVs (raw
+// ByteAddressBuffers), scalars are root constants.  Uses d3d12.dll, dxgi.dll and d3dcompiler_47.dll (all part of Windows 10); software "WARP"
+// adapters are listed too, so the backend also works on machines without a Direct3D 12 GPU.
+// COM is called through vtable slots taken from the Windows SDK headers (d3d12_abi.kc is generated from them: tools/gen_d3d12_abi.py).
+// With KGPU_D3D12_EMU=1 a software emulation of the COM objects stands in for the Windows libraries (it runs the kernels on the CPU
+// interpreter): it tests this backend's logic on any machine.   Author: Divyanshu Sinha (MIT License)
+import "types.kc";
+import "sys.kc";
+import "emit_hlsl.kc";
+import "d3d12_abi.kc";
+
+var dx_tried: int; var dx_ok: int; var dx_emu: int; var dx_force_emu: int;
+var dx_CreateDevice: int; var dx_SerializeRootSig: int; var dx_CreateFactory: int; var dx_Compile: int; var dx_CreateEvent: int; var dx_Wait: int; var dx_CloseHandle: int;
+var dx_lib12: int; var dx_libdxgi: int; var dx_libcomp: int; var dx_libk32: int;
+var dx_adapters: int[16]; var dx_nadapters: int;
+var dx_emu_prog: int;                                    // (emulation) the program the next D3DCompile call "compiles"
+/// use the emulated COM layer (same as KGPU_D3D12_EMU=1); call before the first kgpu function of the program
+fn kg_d3d12_use_emulator() { dx_force_emu = 1; }
+
+fn dx_vt(o: int, idx: int) -> int { let vt = kg_r64(o as *u8, 0); return kg_r64(vt as *u8, idx * 8); }
+fn dx_release(o: int) { if (o != 0) { callp(dx_vt(o, VT_IUnknown_Release), o); } }
+fn dx_bad(hr: int) -> bool { return (hr & 0xFFFFFFFF) >= 0x80000000; }
+fn dx_fail(what: *u8, hr: int) -> int {
+    let c = hr & 0xFFFFFFFF;
+    var hint = "";
+    if (c == 0x887A0005) { hint = " - the GPU was removed or reset (driver crash / TDR)"; } else if (c == 0x887A0006) { hint = " - the GPU hung (a kernel ran too long)"; }
+    else if (c == 0x887A0004) { hint = " - unsupported on this adapter"; } else if (c == 0x80070057) { hint = " - invalid argument"; } else if (c == 0x8007000E) { hint = " - out of memory"; }
+    kg_set_error(f"d3d12: {what} failed (HRESULT 0x{kg_hex8(c)}{hint})");
+    return -1;
+}
+
+fn dx_load() -> bool {
+    if (dx_tried != 0) { return dx_ok != 0; }
+    dx_tried = 1;
+    if (kg_env_flag("KGPU_D3D12_EMU") || dx_force_emu != 0) { dx_emu = 1; dx_emu_setup(); dx_ok = 1; return true; }
+#ifdef __WINDOWS__
+    dx_lib12 = kg_dl_open("d3d12.dll"); dx_libdxgi = kg_dl_open("dxgi.dll"); dx_libcomp = kg_dl_open("d3dcompiler_47.dll"); dx_libk32 = kg_dl_open("kernel32.dll");
+    if (dx_lib12 == 0 || dx_libdxgi == 0 || dx_libcomp == 0 || dx_libk32 == 0) { return false; }
+    dx_CreateDevice = kg_dl_sym(dx_lib12, "D3D12CreateDevice"); dx_SerializeRootSig = kg_dl_sym(dx_lib12, "D3D12SerializeRootSignature");
+    dx_CreateFactory = kg_dl_sym(dx_libdxgi, "CreateDXGIFactory1"); dx_Compile = kg_dl_sym(dx_libcomp, "D3DCompile");
+    dx_CreateEvent = kg_dl_sym(dx_libk32, "CreateEventW"); dx_Wait = kg_dl_sym(dx_libk32, "WaitForSingleObject"); dx_CloseHandle = kg_dl_sym(dx_libk32, "CloseHandle");
+    if (dx_CreateDevice == 0 || dx_SerializeRootSig == 0 || dx_CreateFactory == 0 || dx_Compile == 0 || dx_CreateEvent == 0 || dx_Wait == 0) { return false; }
+    dx_ok = 1; return true;
+#else
+    return false;
+#endif
+}
+
+fn dx_enumerate() -> int {
+    if (!dx_load()) { return 0; }
+    let t = alloc(400); kg_w64(t, 0, 0);
+    let iid = iid_idxgifactory1();
+    if (dx_bad(kg_ret32(callp(dx_CreateFactory, iid, t)))) { free(t); free(iid); return 0; }
+    let factory = kg_r64(t, 0); free(iid);
+    let dxiid = iid_id3d12device();
+    var added = 0;
+    for (i in 0..16) {
+        kg_w64(t, 0, 0);
+        if (kg_ret32(callp(dx_vt(factory, VT_IDXGIFactory1_EnumAdapters1), factory, i, t)) != 0) { break; }
+        let ad = kg_r64(t, 0);
+        let desc = alloc(320); memset(desc, 0, 320);
+        callp(dx_vt(ad, VT_IDXGIAdapter1_GetDesc1), ad, desc);
+        let flags = kg_r32(desc, 304);
+        // does this adapter support Direct3D 12 at feature level 11_0?  (a null output pointer only tests)
+        let ok = kg_ret32(callp(dx_CreateDevice, ad, 0xB000, dxiid, 0));
+        if (dx_bad(ok)) { free(desc); dx_release(ad); continue; }
+        let d = kg_dev_add(KG_BE_D3D12);
+        if (d == null) { free(desc); dx_release(ad); break; }
+        let nm = alloc(130) as *u8; for (k in 0..128) { nm[k] = kg_r16(desc, k * 2) < 128 ? kg_r16(desc, k * 2) : 63; if (kg_r16(desc, k * 2) == 0) { nm[k] = 0; break; } } nm[128] = 0; nm[129] = 0;
+        kg_dev_name(d, nm as *u8); free(nm as *u8);
+        let vram = kg_r64(desc, 272);
+        d->h0 = dx_nadapters; d->local_index = added; dx_adapters[dx_nadapters] = ad; dx_nadapters++;
+        d->vendor = kg_r32(desc, 256);
+        if (dx_emu != 0) { d->vendor = 0xE; }
+        d->kind = (flags & 2) != 0 ? KG_DEV_CPU : (vram >= 1073741824 ? KG_DEV_DISCRETE : KG_DEV_INTEGRATED);
+        d->mem_bytes = vram + kg_r64(desc, 288);
+        d->max_invocations = 1024; d->max_size[0] = 1024; d->max_size[1] = 1024; d->max_size[2] = 64;
+        d->max_groups[0] = 65535; d->max_groups[1] = 65535; d->max_groups[2] = 65535;
+        d->shared_bytes = 32768; d->subgroup = 0; d->units = 0;
+        free(desc); added++;
+    }
+    free(dxiid); free(t);
+    return added;
+}
+
+// ---- the context: device, queue, allocator, one open command list, a fence
+struct DxC { dev: int, queue: int, alloc: int, list: int, fence: int, event: int, fval: int, nt: int, tmp: int[64], dirty: int }
+fn dx_c(ctx: *KgCtx) -> *DxC { return ctx->impl as *DxC; }
+
+fn dx_open(ctx: *KgCtx) -> int {
+    let c = alloc(sizeof(DxC)) as *DxC; memset(c as *u8, 0, sizeof(DxC));
+    let t = alloc(64); let ad = dx_adapters[ctx->dev->h0];
+    let iid = iid_id3d12device(); kg_w64(t, 0, 0);
+    var hr = kg_ret32(callp(dx_CreateDevice, ad, 0xB000, iid, t)); free(iid);
+    if (dx_bad(hr)) { free(t); free(c as *u8); return dx_fail("D3D12CreateDevice", hr); }
+    c->dev = kg_r64(t, 0);
+    // command queue (type DIRECT = 0): D3D12_COMMAND_QUEUE_DESC { Type, Priority, Flags, NodeMask } = 16 bytes
+    memset(t, 0, 64); iid = iid_id3d12commandqueue(); let q = alloc(8); kg_w64(q, 0, 0);
+    hr = kg_ret32(callp(dx_vt(c->dev, VT_ID3D12Device_CreateCommandQueue), c->dev, t, iid, q)); free(iid);
+    if (dx_bad(hr)) { return dx_fail("CreateCommandQueue", hr); }
+    c->queue = kg_r64(q, 0);
+    iid = iid_id3d12commandallocator(); kg_w64(q, 0, 0);
+    hr = kg_ret32(callp(dx_vt(c->dev, VT_ID3D12Device_CreateCommandAllocator), c->dev, 0, iid, q)); free(iid);
+    if (dx_bad(hr)) { return dx_fail("CreateCommandAllocator", hr); }
+    c->alloc = kg_r64(q, 0);
+    iid = iid_id3d12graphicscommandlist(); kg_w64(q, 0, 0);
+    hr = kg_ret32(callp(dx_vt(c->dev, VT_ID3D12Device_CreateCommandList), c->dev, 0, 0, c->alloc, 0, iid, q)); free(iid);       // created open (recording)
+    if (dx_bad(hr)) { return dx_fail("CreateCommandList", hr); }
+    c->list = kg_r64(q, 0);
+    iid = iid_id3d12fence(); kg_w64(q, 0, 0);
+    hr = kg_ret32(callp(dx_vt(c->dev, VT_ID3D12Device_CreateFence), c->dev, 0, 0, iid, q)); free(iid);
+    if (dx_bad(hr)) { return dx_fail("CreateFence", hr); }
+    c->fence = kg_r64(q, 0);
+    c->event = callp(dx_CreateEvent, 0, 0, 0, 0);
+    free(t); free(q);
+    ctx->impl = c as int;
+    return 0;
+}
+
+/// close the list, run it, wait for the GPU, reset the list; also releases the temporary upload resources
+fn dx_flush(ctx: *KgCtx) -> int {
+    let c = dx_c(ctx);
+    if (c->dirty == 0 && c->nt == 0) { return 0; }
+    var hr = kg_ret32(callp(dx_vt(c->list, VT_ID3D12GraphicsCommandList_Close), c->list));
+    if (dx_bad(hr)) { return dx_fail("closing the command list", hr); }
+    let lp = alloc(8); kg_w64(lp, 0, c->list);
+    callp(dx_vt(c->queue, VT_ID3D12CommandQueue_ExecuteCommandLists), c->queue, 1, lp); free(lp);
+    c->fval++;
+    hr = kg_ret32(callp(dx_vt(c->queue, VT_ID3D12CommandQueue_Signal), c->queue, c->fence, c->fval));
+    if (dx_bad(hr)) { return dx_fail("Signal", hr); }
+    if (callp(dx_vt(c->fence, VT_ID3D12Fence_GetCompletedValue), c->fence) < c->fval) {
+        callp(dx_vt(c->fence, VT_ID3D12Fence_SetEventOnCompletion), c->fence, c->fval, c->event);
+        callp(dx_Wait, c->event, 0xFFFFFFFF);
+    }
+    hr = kg_ret32(callp(dx_vt(c->dev, VT_ID3D12Device_GetDeviceRemovedReason), c->dev));
+    if (hr != 0) { return dx_fail("the device", hr); }
+    for (i in 0..c->nt) { dx_release(c->tmp[i]); }
+    c->nt = 0; c->dirty = 0;
+    hr = kg_ret32(callp(dx_vt(c->alloc, VT_ID3D12CommandAllocator_Reset), c->alloc));
+    if (dx_bad(hr)) { return dx_fail("resetting the command allocator", hr); }
+    hr = kg_ret32(callp(dx_vt(c->list, VT_ID3D12GraphicsCommandList_Reset), c->list, c->alloc, 0));
+    if (dx_bad(hr)) { return dx_fail("resetting the command list", hr); }
+    return 0;
+}
+fn dx_close(ctx: *KgCtx) {
+    let c = dx_c(ctx);
+    dx_flush(ctx);
+    dx_release(c->fence); dx_release(c->list); dx_release(c->alloc); dx_release(c->queue); dx_release(c->dev);
+    if (c->event != 0 && dx_CloseHandle != 0) { callp(dx_CloseHandle, c->event); }
+    free(c as *u8);
+}
+
+// ---- resources
+/// a committed buffer resource: heap 1 default, 2 upload, 3 readback.  D3D12_HEAP_PROPERTIES (20 bytes), D3D12_RESOURCE_DESC (56 bytes)
+fn dx_resource(c: *DxC, heap: int, bytes: int, state: int, flags: int, out: *int) -> int {
+    let hp = alloc(24); memset(hp, 0, 24); kg_w32(hp, 0, heap); kg_w32(hp, 12, 1); kg_w32(hp, 16, 1);
+    let rd = alloc(64); memset(rd, 0, 64);
+    kg_w32(rd, 0, 1); kg_w64(rd, 16, bytes); kg_w32(rd, 24, 1); kg_w16(rd, 28, 1); kg_w16(rd, 30, 1); kg_w32(rd, 36, 1); kg_w32(rd, 44, 1); kg_w32(rd, 48, flags);
+    let iid = iid_id3d12resource(); let t = alloc(8); kg_w64(t, 0, 0);
+    let hr = kg_ret32(callp(dx_vt(c->dev, VT_ID3D12Device_CreateCommittedResource), c->dev, hp, 0, rd, state, 0, iid, t));
+    free(iid); free(hp); free(rd);
+    let r = kg_r64(t, 0); free(t);
+    if (dx_bad(hr)) { return dx_fail("CreateCommittedResource", hr); }
+    *out = r; return 0;
+}
+/// D3D12_RESOURCE_BARRIER (32 bytes): a transition of one resource, or (res == 0, kind 2) a UAV barrier
+fn dx_barrier(c: *DxC, res: int, before: int, after: int) {
+    let b = alloc(32); memset(b, 0, 32);
+    if (res == 0) { kg_w32(b, 0, 2); } else { kg_w32(b, 0, 0); kg_w64(b, 8, res); kg_w32(b, 16, 0xFFFFFFFF); kg_w32(b, 20, before); kg_w32(b, 24, after); }
+    callp(dx_vt(c->list, VT_ID3D12GraphicsCommandList_ResourceBarrier), c->list, 1, b);
+    free(b);
+}
+fn dx_buf_new(ctx: *KgCtx, b: *KgBuf) -> int {
+    let c = dx_c(ctx);
+    var r = 0;
+    if (dx_resource(c, 1, (b->bytes + 3) & ~3, 0x8, 4, &r) != 0) { return -1; }
+    b->impl = r; b->impl3 = callp(dx_vt(r, VT_ID3D12Resource_GetGPUVirtualAddress), r);
+    // fresh buffers are zero in kgpu: clear through an upload of zeros would cost memory, so rely on the driver's zero-initialised committed memory
+    return 0;
+}
+fn dx_buf_free(ctx: *KgCtx, b: *KgBuf) { if (b->impl != 0) { dx_flush(ctx); dx_release(b->impl); b->impl = 0; } }
+fn dx_buf_write(ctx: *KgCtx, b: *KgBuf, off: int, src: *u8, n: int) -> int {
+    let c = dx_c(ctx);
+    if (c->nt >= 60) { if (dx_flush(ctx) != 0) { return -1; } }
+    var up = 0;
+    if (dx_resource(c, 2, n, 0xAC3, 0, &up) != 0) { return -1; }
+    let t = alloc(8); kg_w64(t, 0, 0);
+    let hr = kg_ret32(callp(dx_vt(up, VT_ID3D12Resource_Map), up, 0, 0, t));
+    if (dx_bad(hr)) { dx_release(up); free(t); return dx_fail("Map (upload)", hr); }
+    memcpy(kg_r64(t, 0) as *u8, src, n);
+    callp(dx_vt(up, VT_ID3D12Resource_Unmap), up, 0, 0); free(t);
+    dx_barrier(c, b->impl, 0x8, 0x400);
+    callp(dx_vt(c->list, VT_ID3D12GraphicsCommandList_CopyBufferRegion), c->list, b->impl, off, up, 0, n);
+    dx_barrier(c, b->impl, 0x400, 0x8);
+    c->tmp[c->nt] = up; c->nt++; c->dirty = 1;
+    return 0;
+}
+fn dx_buf_read(ctx: *KgCtx, b: *KgBuf, off: int, dst: *u8, n: int) -> int {
+    let c = dx_c(ctx);
+    var rb = 0;
+    if (dx_resource(c, 3, n, 0x400, 0, &rb) != 0) { return -1; }
+    dx_barrier(c, b->impl, 0x8, 0x800);
+    callp(dx_vt(c->list, VT_ID3D12GraphicsCommandList_CopyBufferRegion), c->list, rb, 0, b->impl, off, n);
+    dx_barrier(c, b->impl, 0x800, 0x8);
+    c->dirty = 1;
+    if (dx_flush(ctx) != 0) { dx_release(rb); return -1; }
+    let t = alloc(8); kg_w64(t, 0, 0);
+    let hr = kg_ret32(callp(dx_vt(rb, VT_ID3D12Resource_Map), rb, 0, 0, t));
+    if (dx_bad(hr)) { dx_release(rb); free(t); return dx_fail("Map (readback)", hr); }
+    memcpy(dst, kg_r64(t, 0) as *u8, n);
+    callp(dx_vt(rb, VT_ID3D12Resource_Unmap), rb, 0, 0); free(t);
+    dx_release(rb);
+    return 0;
+}
+fn dx_buf_copy(ctx: *KgCtx, d: *KgBuf, doff: int, s: *KgBuf, soff: int, n: int) -> int {
+    let c = dx_c(ctx);
+    dx_barrier(c, d->impl, 0x8, 0x400); dx_barrier(c, s->impl, 0x8, 0x800);
+    callp(dx_vt(c->list, VT_ID3D12GraphicsCommandList_CopyBufferRegion), c->list, d->impl, doff, s->impl, soff, n);
+    dx_barrier(c, d->impl, 0x400, 0x8); dx_barrier(c, s->impl, 0x800, 0x8);
+    c->dirty = 1; return 0;
+}
+fn dx_buf_zero(ctx: *KgCtx, b: *KgBuf, off: int, n: int) -> int {
+    let z = alloc(n + 4); memset(z, 0, n + 4);
+    let r = dx_buf_write(ctx, b, off, z, n); free(z);
+    return r;
+}
+
+// ---- kernels
+fn dx_kernel_new(ctx: *KgCtx, k: *KgKernel) -> int {
+    let c = dx_c(ctx); let p = k->prog;
+    let src = kg_emit_hlsl(p);
+    let t = alloc(32); kg_w64(t, 0, 0); kg_w64(t, 8, 0);
+    let nm = "kgpu.hlsl"; let ent = "main"; let tgt = "cs_5_0";
+    dx_emu_prog = p as int;
+    var hr = kg_ret32(callp(dx_Compile, src, strlen(src), nm, 0, 0, ent, tgt, 0, 0, t, t + 8));
+    let code = kg_r64(t, 0); let errb = kg_r64(t, 8);
+    if (dx_bad(hr) || code == 0) {
+        var msg: *u8 = "the HLSL compiler rejected the kernel";
+        if (errb != 0) { msg = callp(dx_vt(errb, VT_ID3D10Blob_GetBufferPointer), errb) as *u8; }
+        kg_set_error(f"d3d12: {msg}");
+        if (kg_verbose != 0) { eprintf("--- HLSL ---\n%s\n", src); }
+        free(t); free(src); return -1;
+    }
+    free(src);
+    let np = p->nbuf;
+    // root signature: np root UAVs (u0..), then root constants (b0): the scalars and the dispatch size
+    let params = alloc((np + 1) * 32 + 8); memset(params, 0, (np + 1) * 32 + 8);
+    for (i in 0..np) { kg_w32(params, i * 32, 4); kg_w32(params, i * 32 + 8, i); }
+    kg_w32(params, np * 32, 1); kg_w32(params, np * 32 + 8, 0); kg_w32(params, np * 32 + 12, 0); kg_w32(params, np * 32 + 16, p->nsc + 3);
+    let rsd = alloc(48); memset(rsd, 0, 48); kg_w32(rsd, 0, np + 1); kg_w64(rsd, 8, params as int);
+    let sb = alloc(16); kg_w64(sb, 0, 0); kg_w64(sb, 8, 0);
+    hr = kg_ret32(callp(dx_SerializeRootSig, rsd, 1, sb, sb + 8));
+    free(params); free(rsd);
+    if (dx_bad(hr)) {
+        let eb = kg_r64(sb, 8); if (eb != 0) { kg_set_error(f"d3d12: root signature: {callp(dx_vt(eb, VT_ID3D10Blob_GetBufferPointer), eb) as *u8}"); free(sb); free(t); return -1; }
+        free(sb); free(t); return dx_fail("D3D12SerializeRootSignature", hr);
+    }
+    let blob = kg_r64(sb, 0); free(sb);
+    let o = alloc(8); kg_w64(o, 0, 0);
+    let iid = iid_id3d12rootsignature();
+    let bptr = callp(dx_vt(blob, VT_ID3D10Blob_GetBufferPointer), blob); let bsz = callp(dx_vt(blob, VT_ID3D10Blob_GetBufferSize), blob);      // (not nested in the call below: nested callp clobbers argument registers)
+    hr = kg_ret32(callp(dx_vt(c->dev, VT_ID3D12Device_CreateRootSignature), c->dev, 0, bptr, bsz, iid, o));
+    free(iid); dx_release(blob);
+    if (dx_bad(hr)) { free(o); free(t); return dx_fail("CreateRootSignature", hr); }
+    let rs = kg_r64(o, 0);
+    // compute pipeline state: D3D12_COMPUTE_PIPELINE_STATE_DESC (56 bytes)
+    let pd = alloc(64); memset(pd, 0, 64);
+    let cptr = callp(dx_vt(code, VT_ID3D10Blob_GetBufferPointer), code); let csz = callp(dx_vt(code, VT_ID3D10Blob_GetBufferSize), code);
+    kg_w64(pd, 0, rs); kg_w64(pd, 8, cptr); kg_w64(pd, 16, csz);
+    iid = iid_id3d12pipelinestate(); kg_w64(o, 0, 0);
+    hr = kg_ret32(callp(dx_vt(c->dev, VT_ID3D12Device_CreateComputePipelineState), c->dev, pd, iid, o));
+    free(iid); free(pd); dx_release(code);
+    if (dx_bad(hr)) { dx_release(rs); free(o); free(t); return dx_fail("CreateComputePipelineState", hr); }
+    k->impl = kg_r64(o, 0); k->impl2 = rs;
+    free(o); free(t);
+    return 0;
+}
+fn dx_kernel_free(ctx: *KgCtx, k: *KgKernel) { dx_flush(ctx); dx_release(k->impl); dx_release(k->impl2); }
+fn dx_launch(ctx: *KgCtx, k: *KgKernel, a: *KgArgs, gx: int, gy: int, gz: int) -> int {
+    let c = dx_c(ctx); let p = k->prog; let l = c->list;
+    callp(dx_vt(l, VT_ID3D12GraphicsCommandList_SetPipelineState), l, k->impl);
+    callp(dx_vt(l, VT_ID3D12GraphicsCommandList_SetComputeRootSignature), l, k->impl2);
+    for (i in 0..p->nbuf) { callp(dx_vt(l, VT_ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView), l, i, (a->bufs[i] as *KgBuf)->impl3); }
+    let cv = alloc((p->nsc + 3) * 4 + 8);
+    for (i in 0..p->nsc) { kg_w32(cv, i * 4, a->sc[i]); }
+    kg_w32(cv, p->nsc * 4, gx); kg_w32(cv, p->nsc * 4 + 4, gy); kg_w32(cv, p->nsc * 4 + 8, gz);
+    callp(dx_vt(l, VT_ID3D12GraphicsCommandList_SetComputeRoot32BitConstants), l, p->nbuf, p->nsc + 3, cv, 0);
+    free(cv);
+    callp(dx_vt(l, VT_ID3D12GraphicsCommandList_Dispatch), l, gx, gy, gz);
+    dx_barrier(c, 0, 0, 0);
+    c->dirty = 1;
+    return 0;
+}
+fn dx_sync(ctx: *KgCtx) -> int { return dx_flush(ctx); }
+
+var kg_d3d12_backend_obj: KgBackend;
+fn kg_d3d12_backend() -> *KgBackend {
+    let b = &kg_d3d12_backend_obj;
+    b->id = KG_BE_D3D12; b->name = "d3d12";
+    b->enumerate = dx_enumerate; b->open = dx_open; b->close = dx_close;
+    b->buf_new = dx_buf_new; b->buf_free = dx_buf_free; b->buf_write = dx_buf_write; b->buf_read = dx_buf_read; b->buf_copy = dx_buf_copy; b->buf_zero = dx_buf_zero;
+    b->kernel_new = dx_kernel_new; b->kernel_free = dx_kernel_free; b->launch = dx_launch; b->sync = dx_sync;
+    return b;
+}
+
+// ================================================================== emulated COM layer (KGPU_D3D12_EMU=1)
+// Objects are { vtable pointer, ... } exactly like COM objects; vtable slots come from d3d12_abi.kc, struct fields are read at the documented
+// offsets.  It checks what the real runtime would: resource states around copies and dispatches, root signature shape, constant counts.
+// Dispatches run the kernel's KGIR on the CPU interpreter (the "shader" blob carries the program).
+import "cpu.kc";
+struct EOb { vt: int, kind: int, a: int, b: int, c: int, d: int, e: int, f: int }
+var emu_vts: int[16]; var emu_rp: int[4096]; var emu_nr: int; var emu_ctx: int;
+var emu_errors: int; var emu_dispatches: int; var emu_copies: int; var emu_last_error: *u8;
+fn emu_err(msg: *u8) { emu_errors++; emu_last_error = msg; }
+fn emu_new(kind: int) -> int { let o = alloc(sizeof(EOb)) as *EOb; memset(o as *u8, 0, sizeof(EOb)); o->vt = emu_vts[kind]; o->kind = kind; return o as int; }
+fn emu_find(va: int) -> *EOb {                         // the resource object whose memory contains `va`
+    for (i in 0..emu_nr) { let r = emu_rp[i] as *EOb; if (va >= r->a && va < r->a + r->b) { return r; } }
+    return null;
+}
+fn emu_out(p: int, o: int) { if (p != 0) { kg_w64(p as *u8, 0, o); } }
+fn emu_release(self: int) -> int { return 0; }
+fn emu_release_res(self: int) -> int {
+    let r = self as *EOb;
+    for (i in 0..emu_nr) { if (emu_rp[i] == self) { emu_nr--; emu_rp[i] = emu_rp[emu_nr]; break; } }
+    free(r->a as *u8); return 0;
+}
+fn emu_EnumAdapters1(self: int, i: int, out: int) -> int { if (i != 0) { return 0x887A0002; } emu_out(out, emu_new(2)); return 0; }
+fn emu_GetDesc1(self: int, desc: int) -> int {
+    let nm = "KGPU Direct3D 12 emulator"; let d = desc as *u8;
+    for (i in 0..strlen(nm)) { kg_w16(d, i * 2, nm[i] as int); }
+    kg_w32(d, 256, 0xE); kg_w32(d, 304, 2); return 0;
+}
+fn emu_CreateDevice(ad: int, fl: int, iid: int, out: int) -> int { if (fl != 0xB000) { return 0x80070057; } if (out == 0) { return 1; } emu_out(out, emu_new(3)); return 0; }
+fn emu_CreateFactory(iid: int, out: int) -> int { emu_out(out, emu_new(1)); return 0; }
+fn emu_CreateQueue(self: int, desc: int, iid: int, out: int) -> int { emu_out(out, emu_new(4)); return 0; }
+fn emu_CreateAllocator(self: int, type: int, iid: int, out: int) -> int { emu_out(out, emu_new(5)); return 0; }
+fn emu_CreateList(self: int, node: int, type: int, alloc_: int, pso: int, iid: int, out: int) -> int {
+    let l = emu_new(6); (l as *EOb)->c = alloc(8 * 8 + 48 * 4 + 64) as int; memset((l as *EOb)->c as *u8, 0, 8 * 8 + 48 * 4 + 64); (l as *EOb)->d = 1; emu_out(out, l); return 0;
+}
+fn emu_CreateFence(self: int, init: int, flags: int, iid: int, out: int) -> int { let f = emu_new(7); (f as *EOb)->a = init; emu_out(out, f); return 0; }
+fn emu_CreateResource(self: int, heap: int, flags: int, rd: int, state: int, clear: int, iid: int, out: int) -> int {
+    let h = heap as *u8; let d = rd as *u8;
+    if (kg_r32(d, 0) != 1 || kg_r32(d, 44) != 1) { emu_err("D3D12 resource: only row-major buffers are supported"); return 0x80070057; }
+    let ht = kg_r32(h, 0); let n = kg_r64(d, 16);
+    if (n <= 0) { return 0x80070057; }
+    if (ht == 2 && state != 0xAC3) { emu_err("an upload heap resource must start in GENERIC_READ"); }
+    if (ht == 3 && state != 0x400) { emu_err("a readback heap resource must start in COPY_DEST"); }
+    if (ht == 1 && state != 0x8 && state != 0) { emu_err("unexpected initial state of a default heap buffer"); }
+    if (ht == 1 && (kg_r32(d, 48) & 4) == 0) { emu_err("a default heap buffer used as a UAV needs ALLOW_UNORDERED_ACCESS"); }
+    let r = emu_new(8) as *EOb; r->vt = emu_vts[8];
+    r->a = alloc(n + 16) as int; memset(r->a as *u8, 0, n + 16); r->b = n; r->c = state; r->d = ht;
+    if (emu_nr < 4096) { emu_rp[emu_nr] = r as int; emu_nr++; }
+    emu_out(out, r as int); return 0;
+}
+fn emu_Removed(self: int) -> int { return 0; }
+fn emu_Map(self: int, sub: int, range: int, out: int) -> int { let r = self as *EOb; if (r->d == 1) { emu_err("Map on a default heap resource"); return 0x80070057; } emu_out(out, r->a); return 0; }
+fn emu_Unmap(self: int, sub: int, range: int) -> int { return 0; }
+fn emu_VA(self: int) -> int { return (self as *EOb)->a; }
+fn emu_Execute(self: int, n: int, lists: int) -> int { return 0; }
+fn emu_Signal(self: int, fence: int, v: int) -> int { (fence as *EOb)->a = v; return 0; }
+fn emu_Completed(self: int) -> int { return (self as *EOb)->a; }
+fn emu_SetEvent(self: int, v: int, ev: int) -> int { return 0; }
+fn emu_AllocReset(self: int) -> int { return 0; }
+fn emu_Close(self: int) -> int { let l = self as *EOb; if (l->d == 0) { emu_err("closing a command list that is not open"); } l->d = 0; return 0; }
+fn emu_ListReset(self: int, al: int, pso: int) -> int { let l = self as *EOb; if (l->d != 0) { emu_err("resetting a command list that is still open"); } l->d = 1; l->a = 0; l->b = 0; return 0; }
+fn emu_Barrier(self: int, n: int, bars: int) -> int {
+    for (i in 0..n) {
+        let b = (bars + i * 32) as *u8; let ty = kg_r32(b, 0);
+        if (ty == 0) {
+            let r = kg_r64(b, 8) as *EOb; let before = kg_r32(b, 20); let after = kg_r32(b, 24);
+            if (r->c != before) { emu_err("a transition's StateBefore does not match the resource's current state"); }
+            r->c = after;
+        } else if (ty != 2) { emu_err("unexpected barrier type"); }
+    }
+    return 0;
+}
+fn emu_SetPSO(self: int, pso: int) -> int { (self as *EOb)->a = pso; return 0; }
+fn emu_SetRS(self: int, rs: int) -> int { (self as *EOb)->b = rs; return 0; }
+fn emu_SetUAV(self: int, idx: int, va: int) -> int { if (idx < 0 || idx >= 8) { emu_err("root UAV index out of range"); return 0; } kg_w64(((self as *EOb)->c) as *u8, idx * 8, va); return 0; }
+fn emu_SetConsts(self: int, idx: int, n: int, data: int, off: int) -> int {
+    let l = self as *EOb; if (n + off > 48) { emu_err("too many root constants"); return 0; }
+    memcpy(((l->c as *u8) + 64 + off * 4), data as *u8, n * 4); kg_w32((l->c as *u8), 64 + 48 * 4, n); kg_w32((l->c as *u8), 64 + 48 * 4 + 4, idx); return 0;
+}
+fn emu_Dispatch(self: int, gx: int, gy: int, gz: int) -> int {
+    let l = self as *EOb; let st = l->c as *u8;
+    if (l->a == 0 || l->b == 0) { emu_err("Dispatch without a pipeline state or root signature"); return 0; }
+    let pso = l->a as *EOb; let rs = l->b as *EOb; let p = pso->a as *KgProg;
+    if ((pso->b) != l->b) { emu_err("the root signature set is not the one the pipeline state was created with"); }
+    let rsd = rs->a as *u8;                                         // [nparams, then (type, register, count) per parameter]
+    if (kg_r32(rsd, 0) != p->nbuf + 1) { emu_err("root signature parameter count != buffers + 1"); }
+    if (kg_r32(st, 64 + 48 * 4 + 4) != p->nbuf) { emu_err("root constants were set at the wrong root parameter index"); }
+    if (kg_r32(st, 64 + 48 * 4) != p->nsc + 3) { emu_err("root constant count != scalars + 3"); }
+    if (kg_r32(st, 64 + p->nsc * 4) != gx || kg_r32(st, 64 + p->nsc * 4 + 4) != gy || kg_r32(st, 64 + p->nsc * 4 + 8) != gz) { emu_err("the dispatch size in the root constants differs from the Dispatch arguments"); }
+    if (emu_ctx == 0) { emu_ctx = alloc(sizeof(KgCtx)) as int; memset(emu_ctx as *u8, 0, sizeof(KgCtx)); }
+    let a = alloc(sizeof(KgArgs)) as *KgArgs; memset(a as *u8, 0, sizeof(KgArgs));
+    let bufs = alloc(sizeof(KgBuf) * 8) as *KgBuf; memset(bufs as *u8, 0, sizeof(KgBuf) * 8);
+    a->nb = p->nbuf; a->ns = p->nsc;
+    for (i in 0..p->nbuf) {
+        let va = kg_r64(st, i * 8); let r = emu_find(va);
+        if (r == null) { emu_err("a root UAV points at no resource"); free(a as *u8); free(bufs as *u8); return 0; }
+        if (r->c != 0x8) { emu_err("a buffer bound as a UAV is not in the UNORDERED_ACCESS state"); }
+        bufs[i].host = r->a as *u8; bufs[i].bytes = r->b; a->bufs[i] = &bufs[i] as int;
+    }
+    for (i in 0..p->nsc) { a->sc[i] = kg_r32(st, 64 + i * 4); a->sc_ty[i] = p->sc_ty[i]; }
+    let k = alloc(sizeof(KgKernel)) as *KgKernel; memset(k as *u8, 0, sizeof(KgKernel)); k->prog = p;
+    cpu_launch(emu_ctx as *KgCtx, k, a, gx, gy, gz);
+    emu_dispatches++;
+    free(k as *u8); free(a as *u8); free(bufs as *u8);
+    return 0;
+}
+fn emu_Copy(self: int, dst: int, doff: int, src: int, soff: int, n: int) -> int {
+    let d = dst as *EOb; let s = src as *EOb;
+    if (d->d != 3 && d->c != 0x400) { emu_err("CopyBufferRegion destination is not in the COPY_DEST state"); }
+    if (s->d == 1 && s->c != 0x800) { emu_err("CopyBufferRegion source is not in the COPY_SOURCE state"); }
+    if (doff < 0 || soff < 0 || doff + n > d->b || soff + n > s->b) { emu_err("CopyBufferRegion out of range"); return 0; }
+    memcpy((d->a + doff) as *u8, (s->a + soff) as *u8, n); emu_copies++; return 0;
+}
+fn emu_BlobPtr(self: int) -> int { return (self as *EOb)->a; }
+fn emu_BlobSize(self: int) -> int { return (self as *EOb)->b; }
+fn emu_Serialize(desc: int, ver: int, outb: int, oute: int) -> int {
+    let d = desc as *u8; let n = kg_r32(d, 0); let ps = kg_r64(d, 8) as *u8;
+    if (ver != 1) { emu_err("root signature version"); }
+    let blob = emu_new(11) as *EOb; blob->a = alloc(8 + n * 12) as int; blob->b = 8 + n * 12;
+    kg_w32(blob->a as *u8, 0, n);
+    for (i in 0..n) {
+        let ty = kg_r32(ps, i * 32); let reg = kg_r32(ps, i * 32 + 8); let cnt = ty == 1 ? kg_r32(ps, i * 32 + 16) : 0;
+        if (ty != 4 && ty != 1) { emu_err("unexpected root parameter type"); }
+        if (kg_r32(ps, i * 32 + 24) != 0) { emu_err("root parameters must be visible to all stages"); }
+        kg_w32(blob->a as *u8, 8 + i * 12, ty); kg_w32(blob->a as *u8, 12 + i * 12, reg); kg_w32(blob->a as *u8, 16 + i * 12, cnt);
+    }
+    emu_out(outb, blob as int); return 0;
+}
+fn emu_CreateRS(self: int, node: int, ptr: int, size: int, iid: int, out: int) -> int { let r = emu_new(9) as *EOb; r->a = ptr; r->b = size; emu_out(out, r as int); return 0; }
+fn emu_CreatePSO(self: int, desc: int, iid: int, out: int) -> int {
+    let d = desc as *u8; let rs = kg_r64(d, 0); let code = kg_r64(d, 8); let len = kg_r64(d, 16);
+    if (rs == 0 || code == 0 || len != 8) { emu_err("a compute pipeline needs a root signature and bytecode"); return 0x80070057; }
+    let o = emu_new(10) as *EOb; o->a = kg_r64(code as *u8, 0); o->b = rs; emu_out(out, o as int); return 0;
+}
+fn emu_Compile(src: *u8, len: int, name: *u8, defs: int, inc: int, entry: *u8, target: *u8, f1: int, f2: int, outc: int, oute: int) -> int {
+    var ok = strcmp(entry, "main") == 0 && strcmp(target, "cs_5_0") == 0 && strstr(src, "[numthreads(") != null && strstr(src, "void main(") != null;
+    var depth = 0; for (i in 0..len) { if (src[i] == '{') { depth++; } if (src[i] == '}') { depth--; } }
+    if (depth != 0) { ok = false; }
+    if (!ok) { let e = emu_new(11) as *EOb; e->a = "emulated HLSL compiler: malformed shader" as int; e->b = 40; emu_out(oute, e as int); return 0x80004005; }
+    let b = emu_new(11) as *EOb; b->a = alloc(8) as int; b->b = 8; kg_w64(b->a as *u8, 0, dx_emu_prog); emu_out(outc, b as int); return 0;
+}
+fn emu_CreateEvent(a: int, b: int, c: int, d: int) -> int { return 1; }
+fn emu_Wait(h: int, ms: int) -> int { return 0; }
+fn emu_CloseHandle(h: int) -> int { return 1; }
+fn emu_vtable(kind: int) -> int {
+    let v = alloc(8 * 64) as *u8; memset(v, 0, 8 * 64);
+    kg_w64(v, VT_IUnknown_Release * 8, fnaddr(emu_release));
+    if (kind == 1) { kg_w64(v, VT_IDXGIFactory1_EnumAdapters1 * 8, fnaddr(emu_EnumAdapters1)); }
+    else if (kind == 2) { kg_w64(v, VT_IDXGIAdapter1_GetDesc1 * 8, fnaddr(emu_GetDesc1)); }
+    else if (kind == 3) {
+        kg_w64(v, VT_ID3D12Device_CreateCommandQueue * 8, fnaddr(emu_CreateQueue)); kg_w64(v, VT_ID3D12Device_CreateCommandAllocator * 8, fnaddr(emu_CreateAllocator));
+        kg_w64(v, VT_ID3D12Device_CreateCommandList * 8, fnaddr(emu_CreateList)); kg_w64(v, VT_ID3D12Device_CreateFence * 8, fnaddr(emu_CreateFence));
+        kg_w64(v, VT_ID3D12Device_CreateCommittedResource * 8, fnaddr(emu_CreateResource)); kg_w64(v, VT_ID3D12Device_GetDeviceRemovedReason * 8, fnaddr(emu_Removed));
+        kg_w64(v, VT_ID3D12Device_CreateRootSignature * 8, fnaddr(emu_CreateRS)); kg_w64(v, VT_ID3D12Device_CreateComputePipelineState * 8, fnaddr(emu_CreatePSO));
+    }
+    else if (kind == 4) { kg_w64(v, VT_ID3D12CommandQueue_ExecuteCommandLists * 8, fnaddr(emu_Execute)); kg_w64(v, VT_ID3D12CommandQueue_Signal * 8, fnaddr(emu_Signal)); }
+    else if (kind == 5) { kg_w64(v, VT_ID3D12CommandAllocator_Reset * 8, fnaddr(emu_AllocReset)); }
+    else if (kind == 6) {
+        kg_w64(v, VT_ID3D12GraphicsCommandList_Close * 8, fnaddr(emu_Close)); kg_w64(v, VT_ID3D12GraphicsCommandList_Reset * 8, fnaddr(emu_ListReset));
+        kg_w64(v, VT_ID3D12GraphicsCommandList_ResourceBarrier * 8, fnaddr(emu_Barrier)); kg_w64(v, VT_ID3D12GraphicsCommandList_SetPipelineState * 8, fnaddr(emu_SetPSO));
+        kg_w64(v, VT_ID3D12GraphicsCommandList_SetComputeRootSignature * 8, fnaddr(emu_SetRS)); kg_w64(v, VT_ID3D12GraphicsCommandList_SetComputeRoot32BitConstants * 8, fnaddr(emu_SetConsts));
+        kg_w64(v, VT_ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView * 8, fnaddr(emu_SetUAV)); kg_w64(v, VT_ID3D12GraphicsCommandList_Dispatch * 8, fnaddr(emu_Dispatch));
+        kg_w64(v, VT_ID3D12GraphicsCommandList_CopyBufferRegion * 8, fnaddr(emu_Copy));
+    }
+    else if (kind == 7) { kg_w64(v, VT_ID3D12Fence_GetCompletedValue * 8, fnaddr(emu_Completed)); kg_w64(v, VT_ID3D12Fence_SetEventOnCompletion * 8, fnaddr(emu_SetEvent)); }
+    else if (kind == 8) {
+        kg_w64(v, VT_IUnknown_Release * 8, fnaddr(emu_release_res)); kg_w64(v, VT_ID3D12Resource_Map * 8, fnaddr(emu_Map)); kg_w64(v, VT_ID3D12Resource_Unmap * 8, fnaddr(emu_Unmap));
+        kg_w64(v, VT_ID3D12Resource_GetGPUVirtualAddress * 8, fnaddr(emu_VA));
+    }
+    else if (kind == 11) { kg_w64(v, VT_ID3D10Blob_GetBufferPointer * 8, fnaddr(emu_BlobPtr)); kg_w64(v, VT_ID3D10Blob_GetBufferSize * 8, fnaddr(emu_BlobSize)); }
+    return v as int;
+}
+fn dx_emu_setup() {
+    for (k in 1..12) { emu_vts[k] = emu_vtable(k); }
+    dx_CreateDevice = fnaddr(emu_CreateDevice); dx_SerializeRootSig = fnaddr(emu_Serialize); dx_CreateFactory = fnaddr(emu_CreateFactory); dx_Compile = fnaddr(emu_Compile);
+    dx_CreateEvent = fnaddr(emu_CreateEvent); dx_Wait = fnaddr(emu_Wait); dx_CloseHandle = fnaddr(emu_CloseHandle);
+}

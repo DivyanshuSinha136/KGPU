@@ -1,0 +1,14 @@
+[package]
+name = "kgpu"
+version = "2.3.0"
+description = "GPU compute library for KingCobra: one kernel language for Vulkan, OpenCL and Metal, plus a CPU interpreter. No C."
+license = "MIT"
+authors = ["Divyanshu Sinha"]
+kind = "exe"
+entry = "tools/kgpu.kc"
+
+[build]
+opt = 1
+
+[test]
+dir = "tests"

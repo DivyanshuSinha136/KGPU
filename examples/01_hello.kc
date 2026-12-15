@@ -1,0 +1,37 @@
+// 01_hello -- write a kernel once, run it on whatever GPU is there.
+//   kcs run examples/01_hello.kc
+import "kgpu.kc";
+
+fn main() -> int {
+    // 1. describe the kernel:  out[i] = a[i] * a[i] + k   (k is a scalar argument)
+    let p = kb_new("square_plus");
+    let a = kb_buf(p, KT_F32, 1);              // read-only input
+    let out = kb_buf(p, KT_F32, 0);            // output
+    let k = kb_scalar(p, KT_F32);
+    let n = kb_scalar(p, KT_U32);
+    let i = kb_gid_linear(p);
+    kb_return_if(p, kb_ge(p, i, n));           // the launch is rounded up to whole work-groups
+    let x = kb_load(p, a, i);
+    kb_store(p, out, i, kb_fma(p, x, x, k));
+
+    // 2. open the best device and make buffers
+    let ctx = kg_open_best();
+    if (ctx == null) { println("no device:", kg_error()); return 1; }
+    println("running on", kg_describe(ctx));
+    let count = 10;
+    let host = alloc(count * 4) as *f32;
+    for (j in 0..count) { host[j] = j; }
+    let in_buf = kg_buffer_from(ctx, host as *u8, count);
+    let out_buf = kg_buffer(ctx, count * 4);
+
+    // 3. compile (cached), pass the arguments in kernel order, launch, read back
+    let kern = kg_kernel(ctx, p);
+    if (kern == null) { println("kernel error:", kg_error()); return 1; }
+    let args = kg_args();
+    kg_arg_buf(args, in_buf); kg_arg_buf(args, out_buf); kg_arg_f32(args, 0.5); kg_arg_u32(args, count);
+    kg_launch_1d(ctx, kern, args, count);
+    kg_read(out_buf, 0, host as *u8, count * 4);       // waits for the GPU
+    for (j in 0..count) { println(f"  {j}^2 + 0.5 = {host[j]}"); }
+    kg_close(ctx);
+    return 0;
+}

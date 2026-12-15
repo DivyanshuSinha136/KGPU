@@ -1,0 +1,360 @@
+// cpu.kc -- the CPU backend: an interpreter for KGIR.
+//
+// It is the device every machine has, the reference the GPU results are checked against, and a validator: every buffer and shared
+// memory access is bounds-checked (an out-of-range load returns 0, an out-of-range store is dropped, and both are counted in
+// ctx->oob), which real GPUs silently turn into garbage.  Floating point is evaluated in double and rounded to f32 after every
+// operation, so results are IEEE single precision (math functions: within a few ulp of a GPU's).
+// Work-group invocations run one after the other; a barrier suspends an invocation until the whole group has reached it.
+// Author: Divyanshu Sinha (MIT License)
+import "types.kc";
+import "sys.kc";
+
+struct CpuRun {
+    p: *KgProg, args: *KgArgs, ctx: *KgCtx,
+    group: int[3], ngroups: int[3],
+    sh: *u8, sh_off: int[8],
+    buf: int[8], nelem: int[8],
+    oob: int
+}
+
+struct CpuInv { pc: int, state: int, ri: *int, rf: *float, lid: int[3] }
+
+fn cpu_norm(ty: int, v: int) -> int {
+    if (ty == KT_I32) { return kg_s32(v); }
+    if (ty == KT_U32) { return kg_u32(v); }
+    return v != 0 ? 1 : 0;
+}
+
+fn cpu_f2i(x: float, lo: float, hi: float) -> int {
+    if (x != x) { return 0; }
+    if (x <= lo) { return lo as int; }
+    if (x >= hi) { return hi as int; }
+    return x as int;
+}
+
+/// run one invocation from its current pc until it finishes (state 2) or reaches a barrier (state 1)
+fn cpu_exec(r: *CpuRun, v: *CpuInv) {
+    let p = r->p;
+    let ins = p->ins;
+    let n = p->n;
+    let ri = v->ri;
+    let rf = v->rf;
+    var pc = v->pc;
+    v->state = 0;
+    while (pc < n) {
+        let q = &ins[pc];
+        let op = q->op;
+        let ty = q->ty;
+        let a = q->a;
+        let b = q->b;
+        let isf = ty == KT_F32;
+        if (op == K_CONST) {
+            if (isf) { rf[pc] = kg_bitsf32(q->imm); } else { ri[pc] = q->imm; }
+        } else if (op == K_PARAM) {
+            let bits = r->args->sc[q->imm];
+            if (isf) { rf[pc] = kg_bitsf32(bits); } else { ri[pc] = cpu_norm(ty, bits); }
+        } else if (op == K_BUILTIN) {
+            let k = q->imm;
+            if (k < KB_LID) { ri[pc] = kg_u32(r->group[k - KB_GID] * (k - KB_GID == 0 ? p->lx : (k - KB_GID == 1 ? p->ly : p->lz)) + v->lid[k - KB_GID]); }
+            else if (k < KB_GROUP) { ri[pc] = v->lid[k - KB_LID]; }
+            else if (k < KB_NGROUPS) { ri[pc] = r->group[k - KB_GROUP]; }
+            else { ri[pc] = r->ngroups[k - KB_NGROUPS]; }
+        } else if (op == K_VAR) {
+            if (isf) { rf[pc] = rf[a]; } else { ri[pc] = ri[a]; }
+        } else if (op == K_GET) {
+            if (isf) { rf[pc] = rf[a]; } else { ri[pc] = ri[a]; }
+        } else if (op == K_SET) {
+            if (ins[a].ty == KT_F32) { rf[a] = rf[b]; } else { ri[a] = ri[b]; }
+        } else if (op >= K_ADD && op <= K_SHR) {
+            if (isf) {
+                let x = rf[a];
+                let y = rf[b];
+                var z = 0.0;
+                if (op == K_ADD) { z = x + y; }
+                else if (op == K_SUB) { z = x - y; }
+                else if (op == K_MUL) { z = x * y; }
+                else if (op == K_DIV) { z = x / y; }
+                else if (op == K_REM) { z = fmod(x, y); }
+                else if (op == K_MIN) { z = (y < x || x != x) ? y : x; }
+                else if (op == K_MAX) { z = (y > x || x != x) ? y : x; }
+                rf[pc] = kg_rnd32(z);
+            } else {
+                let x = ri[a];
+                let y = ri[b];
+                var z = 0;
+                if (op == K_ADD) { z = x + y; }
+                else if (op == K_SUB) { z = x - y; }
+                else if (op == K_MUL) { z = x * y; }
+                else if (op == K_DIV) { z = y == 0 ? 0 : x / y; }
+                else if (op == K_REM) { z = y == 0 ? 0 : x % y; }
+                else if (op == K_MIN) { z = x < y ? x : y; }
+                else if (op == K_MAX) { z = x > y ? x : y; }
+                else if (op == K_AND) { z = x & y; }
+                else if (op == K_OR) { z = x | y; }
+                else if (op == K_XOR) { z = x ^ y; }
+                else if (op == K_SHL) { z = x << (y & 31); }
+                else { z = x >> (y & 31); }
+                ri[pc] = cpu_norm(ty, z);
+            }
+        } else if (op >= K_EQ && op <= K_GE) {
+            let ta = ins[a].ty;
+            var res = false;
+            if (ta == KT_F32) {
+                let x = rf[a]; let y = rf[b];
+                if (op == K_EQ) { res = x == y; } else if (op == K_NE) { res = x != y; } else if (op == K_LT) { res = x < y; }
+                else if (op == K_LE) { res = x <= y; } else if (op == K_GT) { res = x > y; } else { res = x >= y; }
+            } else {
+                let x = ri[a]; let y = ri[b];
+                if (op == K_EQ) { res = x == y; } else if (op == K_NE) { res = x != y; } else if (op == K_LT) { res = x < y; }
+                else if (op == K_LE) { res = x <= y; } else if (op == K_GT) { res = x > y; } else { res = x >= y; }
+            }
+            ri[pc] = res ? 1 : 0;
+        } else if (op == K_LAND) { ri[pc] = (ri[a] != 0 && ri[b] != 0) ? 1 : 0; }
+        else if (op == K_LOR) { ri[pc] = (ri[a] != 0 || ri[b] != 0) ? 1 : 0; }
+        else if (op == K_LNOT) { ri[pc] = ri[a] == 0 ? 1 : 0; }
+        else if (op == K_NEG) { if (isf) { rf[pc] = 0.0 - rf[a]; } else { ri[pc] = cpu_norm(ty, 0 - ri[a]); } }
+        else if (op == K_NOT) { ri[pc] = cpu_norm(ty, ~ri[a]); }
+        else if (op == K_ABS) { if (isf) { rf[pc] = fabs(rf[a]); } else { let x = ri[a]; ri[pc] = cpu_norm(ty, x < 0 ? 0 - x : x); } }
+        else if (op == K_CAST) {
+            let ft = ins[a].ty;
+            if (ty == KT_F32) {
+                if (ft == KT_BOOL) { rf[pc] = ri[a] != 0 ? 1.0 : 0.0; } else { rf[pc] = kg_rnd32(ri[a] as float); }
+            } else if (ty == KT_BOOL) {
+                if (ft == KT_F32) { ri[pc] = rf[a] != 0.0 ? 1 : 0; } else { ri[pc] = ri[a] != 0 ? 1 : 0; }
+            } else if (ty == KT_I32) {
+                if (ft == KT_F32) { ri[pc] = cpu_f2i(rf[a], -2147483648.0, 2147483647.0); } else { ri[pc] = kg_s32(ri[a]); }
+            } else {
+                if (ft == KT_F32) { ri[pc] = cpu_f2i(rf[a], 0.0, 4294967295.0); } else { ri[pc] = kg_u32(ri[a]); }
+            }
+        } else if (op == K_SELECT) {
+            if (isf) { rf[pc] = ri[a] != 0 ? rf[b] : rf[q->c]; } else { ri[pc] = ri[a] != 0 ? ri[b] : ri[q->c]; }
+        } else if (op == K_BITCAST) {
+            var bits = 0;
+            if (ins[a].ty == KT_F32) { bits = kg_f32bits(rf[a]); } else { bits = ri[a]; }
+            if (ty == KT_F32) { rf[pc] = kg_bitsf32(bits); } else { ri[pc] = cpu_norm(ty, bits); }
+        } else if (op >= K_POPC && op <= K_CTZ) {
+            let x = ri[a] & 0xFFFFFFFF;
+            var z = 0;
+            if (op == K_POPC) { var t = x; while (t != 0) { z = z + (t & 1); t = t >> 1; } }
+            else if (op == K_CLZ) { z = 32; var t = x; while (t != 0) { z--; t = t >> 1; } }
+            else { if (x == 0) { z = 32; } else { var t = x; while ((t & 1) == 0) { z++; t = t >> 1; } } }
+            ri[pc] = cpu_norm(ty, z);
+        } else if (op == K_ISNAN) { ri[pc] = rf[a] != rf[a] ? 1 : 0; }
+        else if (op == K_ISINF) { let x = rf[a]; ri[pc] = (x == x && (x > 3.4028234663852886e38 || x < -3.4028234663852886e38)) ? 1 : 0; }
+        else if (op >= K_SINH && op <= K_FRACT) {
+            let x = rf[a];
+            var z = 0.0;
+            if (op == K_SINH) { z = (exp(x) - exp(0.0 - x)) * 0.5; }
+            else if (op == K_COSH) { z = (exp(x) + exp(0.0 - x)) * 0.5; }
+            else if (op == K_SIGN) { z = x > 0.0 ? 1.0 : (x < 0.0 ? -1.0 : 0.0); }
+            else { z = x - floor(x); z = kg_rnd32(z); if (z >= 1.0) { z = 0.99999994039535522; } }
+            rf[pc] = kg_rnd32(z);
+        } else if (op >= K_SQRT && op <= K_ATAN) {
+            let x = rf[a];
+            var z = 0.0;
+            if (op == K_SQRT) { z = sqrt(x); }
+            else if (op == K_RSQRT) { z = 1.0 / sqrt(x); }
+            else if (op == K_SIN) { z = sin(x); }
+            else if (op == K_COS) { z = cos(x); }
+            else if (op == K_TAN) { z = tan(x); }
+            else if (op == K_EXP) { z = exp(x); }
+            else if (op == K_LOG) { z = log(x); }
+            else if (op == K_EXP2) { z = pow(2.0, x); }
+            else if (op == K_LOG2) { z = log2(x); }
+            else if (op == K_FLOOR) { z = floor(x); }
+            else if (op == K_CEIL) { z = ceil(x); }
+            else if (op == K_TRUNC) { z = trunc(x); }
+            else if (op == K_ROUND) { z = round(x); }
+            else if (op == K_TANH) {
+                if (x > 20.0) { z = 1.0; } else if (x < -20.0) { z = -1.0; }
+                else { let e = exp(2.0 * x); z = (e - 1.0) / (e + 1.0); }
+            }
+            else if (op == K_ASIN) { z = asin(x); }
+            else if (op == K_ACOS) { z = acos(x); }
+            else { z = atan(x); }
+            rf[pc] = kg_rnd32(z);
+        } else if (op == K_POW) { rf[pc] = kg_rnd32(pow(rf[a], rf[b])); }
+        else if (op == K_ATAN2) { rf[pc] = kg_rnd32(atan2(rf[a], rf[b])); }
+        else if (op == K_FMA) { rf[pc] = kg_rnd32(rf[a] * rf[b] + rf[q->c]); }
+        else if (op == K_LOAD) {
+            let bi = ins[a].imm;
+            let idx = ri[b];
+            if (idx < 0 || idx >= r->nelem[bi]) {
+                r->oob++;
+                if (isf) { rf[pc] = 0.0; } else { ri[pc] = 0; }
+            } else {
+                let base = r->buf[bi] as *u8;
+                if (isf) { rf[pc] = *((base + idx * 4) as *f32); }
+                else if (ty == KT_I32) { ri[pc] = *((base + idx * 4) as *i32); }
+                else { ri[pc] = *((base + idx * 4) as *u32); }
+            }
+        } else if (op == K_STORE) {
+            let bi = ins[a].imm;
+            let idx = ri[b];
+            if (idx < 0 || idx >= r->nelem[bi]) { r->oob++; }
+            else {
+                let base = r->buf[bi] as *u8;
+                if (ins[q->c].ty == KT_F32) { *((base + idx * 4) as *f32) = rf[q->c]; }
+                else { *((base + idx * 4) as *u32) = ri[q->c] as u32; }
+            }
+        } else if (op == K_SLOAD) {
+            let si = ins[a].imm;
+            let idx = ri[b];
+            if (idx < 0 || idx >= p->sh_len[si]) {
+                r->oob++;
+                if (isf) { rf[pc] = 0.0; } else { ri[pc] = 0; }
+            } else {
+                let base = r->sh + r->sh_off[si];
+                if (isf) { rf[pc] = *((base + idx * 4) as *f32); }
+                else if (ty == KT_I32) { ri[pc] = *((base + idx * 4) as *i32); }
+                else { ri[pc] = *((base + idx * 4) as *u32); }
+            }
+        } else if (op == K_SSTORE) {
+            let si = ins[a].imm;
+            let idx = ri[b];
+            if (idx < 0 || idx >= p->sh_len[si]) { r->oob++; }
+            else {
+                let base = r->sh + r->sh_off[si];
+                if (ins[q->c].ty == KT_F32) { *((base + idx * 4) as *f32) = rf[q->c]; }
+                else { *((base + idx * 4) as *u32) = ri[q->c] as u32; }
+            }
+        } else if (op >= K_ATOM_ADD && op <= K_ATOM_CAS) {
+            let bi = ins[a].imm;
+            let idx = ri[b];
+            if (idx < 0 || idx >= r->nelem[bi]) { r->oob++; ri[pc] = 0; }
+            else {
+                let cell = (r->buf[bi] as *u8 + idx * 4) as *u32;
+                let old = ty == KT_I32 ? (*(cell as *i32)) as int : (*cell) as int;
+                let x = ri[q->c];
+                var nv = old;
+                if (op == K_ATOM_ADD) { nv = old + x; }
+                else if (op == K_ATOM_MIN) { nv = x < old ? x : old; }
+                else if (op == K_ATOM_MAX) { nv = x > old ? x : old; }
+                else if (op == K_ATOM_AND) { nv = old & x; }
+                else if (op == K_ATOM_OR) { nv = old | x; }
+                else if (op == K_ATOM_XOR) { nv = old ^ x; }
+                else if (op == K_ATOM_XCHG) { nv = x; }
+                else { if (old == x) { nv = ri[q->d]; } }
+                *cell = nv as u32;
+                ri[pc] = old;
+            }
+        } else if (op == K_IF) {
+            if (ri[a] == 0) { pc = q->c; }
+        } else if (op == K_ELSE) {
+            pc = q->d;
+        } else if (op == K_ENDLOOP) {
+            pc = q->d;
+        } else if (op == K_BREAKIF) {
+            if (ri[a] != 0) { pc = q->d; }
+        } else if (op == K_RETIF) {
+            if (ri[a] != 0) { v->state = 2; v->pc = n; return; }
+        } else if (op == K_BARRIER) {
+            v->pc = pc + 1; v->state = 1; return;
+        }
+        pc++;
+    }
+    v->pc = n; v->state = 2;
+}
+
+fn cpu_launch(ctx: *KgCtx, k: *KgKernel, a: *KgArgs, gx: int, gy: int, gz: int) -> int {
+    let p = k->prog;
+    let r = alloc(sizeof(CpuRun)) as *CpuRun;
+    r->p = p; r->args = a; r->ctx = ctx;
+    r->ngroups[0] = gx; r->ngroups[1] = gy; r->ngroups[2] = gz;
+    for (i in 0..p->nbuf) {
+        let b = a->bufs[i] as *KgBuf;
+        r->buf[i] = b->host as int; r->nelem[i] = b->bytes / 4;
+    }
+    var shbytes = 0;
+    for (i in 0..p->nsh) { r->sh_off[i] = shbytes; shbytes = shbytes + p->sh_len[i] * 4; }
+    r->sh = alloc(shbytes + 16);
+    let linv = p->lx * p->ly * p->lz;
+    let ninv = p->has_barrier != 0 ? linv : 1;
+    let invs = alloc(ninv * sizeof(CpuInv)) as *CpuInv;
+    for (i in 0..ninv) {
+        invs[i].ri = alloc(p->n * 8 + 8) as *int;
+        invs[i].rf = alloc(p->n * 8 + 8) as *float;
+    }
+    for (z in 0..gz) {
+        for (y in 0..gy) {
+            for (x in 0..gx) {
+                r->group[0] = x; r->group[1] = y; r->group[2] = z;
+                if (shbytes > 0) { memset(r->sh, 0, shbytes); }
+                if (p->has_barrier == 0) {
+                    let v = &invs[0];
+                    for (lz in 0..p->lz) {
+                        for (ly in 0..p->ly) {
+                            for (lx in 0..p->lx) {
+                                v->lid[0] = lx; v->lid[1] = ly; v->lid[2] = lz;
+                                v->pc = 0;
+                                cpu_exec(r, v);
+                            }
+                        }
+                    }
+                } else {
+                    var t = 0;
+                    for (lz in 0..p->lz) {
+                        for (ly in 0..p->ly) {
+                            for (lx in 0..p->lx) {
+                                invs[t].lid[0] = lx; invs[t].lid[1] = ly; invs[t].lid[2] = lz;
+                                invs[t].pc = 0; invs[t].state = 0;
+                                t++;
+                            }
+                        }
+                    }
+                    // lock-step phases: run every invocation to its next barrier (or its end), then release them all
+                    var live = linv;
+                    var rounds = 0;
+                    while (live > 0 && rounds < 1000000) {
+                        live = 0;
+                        for (t2 in 0..linv) {
+                            if (invs[t2].state == 2) { continue; }
+                            cpu_exec(r, &invs[t2]);
+                            if (invs[t2].state != 2) { live++; }
+                        }
+                        rounds++;
+                    }
+                }
+            }
+        }
+    }
+    ctx->oob = ctx->oob + r->oob;
+    if (r->oob > 0) { kg_set_error("kgpu: a kernel on the CPU device accessed memory out of range"); }
+    for (i in 0..ninv) { free(invs[i].ri as *u8); free(invs[i].rf as *u8); }
+    let bad = r->oob > 0 ? 1 : 0;
+    free(invs as *u8); free(r->sh); free(r as *u8);
+    return bad;
+}
+
+fn cpu_open(ctx: *KgCtx) -> int { return 0; }
+fn cpu_close(ctx: *KgCtx) { }
+fn cpu_buf_new(ctx: *KgCtx, b: *KgBuf) -> int { b->host = alloc(b->bytes + 16); return b->host == null ? -1 : 0; }
+fn cpu_buf_free(ctx: *KgCtx, b: *KgBuf) { free(b->host); b->host = null; }
+fn cpu_buf_write(ctx: *KgCtx, b: *KgBuf, off: int, src: *u8, n: int) -> int { memcpy(b->host + off, src, n); return 0; }
+fn cpu_buf_read(ctx: *KgCtx, b: *KgBuf, off: int, dst: *u8, n: int) -> int { memcpy(dst, b->host + off, n); return 0; }
+fn cpu_buf_copy(ctx: *KgCtx, d: *KgBuf, doff: int, s: *KgBuf, soff: int, n: int) -> int { memmove(d->host + doff, s->host + soff, n); return 0; }
+fn cpu_buf_zero(ctx: *KgCtx, b: *KgBuf, off: int, n: int) -> int { memset(b->host + off, 0, n); return 0; }
+fn cpu_kernel_new(ctx: *KgCtx, k: *KgKernel) -> int { return 0; }
+fn cpu_kernel_free(ctx: *KgCtx, k: *KgKernel) { }
+fn cpu_sync(ctx: *KgCtx) -> int { return 0; }
+
+var kg_cpu_devices: int;
+fn cpu_enumerate() -> int { return 1; }
+fn cpu_fill_device(d: *KgDevice) {
+    d->backend = KG_BE_CPU; d->kind = KG_DEV_CPU; d->local_index = 0;
+    memcpy(&d->name[0], "KGPU CPU interpreter (reference and validator)", 47);
+    d->max_invocations = 1024; d->max_size[0] = 1024; d->max_size[1] = 1024; d->max_size[2] = 64;
+    d->max_groups[0] = 65535; d->max_groups[1] = 65535; d->max_groups[2] = 65535;
+    d->shared_bytes = KG_MAX_SHARED_BYTES; d->units = 1; d->subgroup = 1; d->score = 1;
+}
+
+var kg_cpu_backend_obj: KgBackend;
+fn kg_cpu_backend() -> *KgBackend {
+    let b = &kg_cpu_backend_obj;
+    b->id = KG_BE_CPU; b->name = "cpu";
+    b->enumerate = cpu_enumerate; b->open = cpu_open; b->close = cpu_close;
+    b->buf_new = cpu_buf_new; b->buf_free = cpu_buf_free; b->buf_write = cpu_buf_write; b->buf_read = cpu_buf_read;
+    b->buf_copy = cpu_buf_copy; b->buf_zero = cpu_buf_zero;
+    b->kernel_new = cpu_kernel_new; b->kernel_free = cpu_kernel_free; b->launch = cpu_launch; b->sync = cpu_sync;
+    return b;
+}

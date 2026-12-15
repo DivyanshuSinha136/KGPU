@@ -1,0 +1,38 @@
+// A transformer block with the tensor API: layer norm, causal self-attention (4 heads), residual, GELU feed-forward, residual.
+//   kcs run examples/05_transformer_block.kc          (KGPU_BACKEND=vulkan|opencl|cpu picks a device)
+import "../kgpu.kc";
+
+fn main() -> int {
+    let ctx = kg_open_best();
+    if (ctx == null) { println("no device:", kg_error()); return 1; }
+    println("device:", kg_describe(ctx));
+    let B = 2; let S = 16; let D = 32; let H = 4; let DH = D / H; let FF = 64;
+    var sx: int[4] = [B, S, D, 1];
+    let x = kt_random(ctx, 3, &sx[0], 1, 0.0, 1.0);
+    var sw: int[4] = [D, D, 1, 1]; var sf1: int[4] = [D, FF, 1, 1]; var sf2: int[4] = [FF, D, 1, 1];
+    let wq = kt_random(ctx, 2, &sw[0], 2, 0.0, 0.15); let wk = kt_random(ctx, 2, &sw[0], 3, 0.0, 0.15);
+    let wv = kt_random(ctx, 2, &sw[0], 4, 0.0, 0.15); let wo = kt_random(ctx, 2, &sw[0], 5, 0.0, 0.15);
+    let w1 = kt_random(ctx, 2, &sf1[0], 6, 0.0, 0.15); let w2 = kt_random(ctx, 2, &sf2[0], 7, 0.0, 0.15);
+
+    let n1 = kt_layernorm(x, null, null, 1e-5);
+    let q = kt_dense(n1, wq, null, ACT_NONE); let k = kt_dense(n1, wk, null, ACT_NONE); let v = kt_dense(n1, wv, null, ACT_NONE);
+    // split the model dimension into heads: [B, S, H, DH] -> [B, H, S, DH]
+    var sh: int[4] = [B, S, H, DH];
+    let q4 = kt_transpose(kt_reshape(q, 4, &sh[0]), 1, 2); let k4 = kt_transpose(kt_reshape(k, 4, &sh[0]), 1, 2); let v4 = kt_transpose(kt_reshape(v, 4, &sh[0]), 1, 2);
+    let att = kt_attention(q4, k4, v4, 1);                                       // causal
+    let merged = kt_transpose(att, 1, 2);                                        // [B, S, H, DH]
+    let flat = kt_reshape(merged, 3, &sx[0]);
+    let proj = kt_dense(flat, wo, null, ACT_NONE);
+    let r1 = kt_add(x, proj);
+    let n2 = kt_layernorm(r1, null, null, 1e-5);
+    let ff = kt_dense(kt_dense(n2, w1, null, ACT_GELU), w2, null, ACT_NONE);
+    let out = kt_add(r1, ff);
+    if (out == null) { println("error:", kg_error()); return 1; }
+    let h = kt_to_host(out) as *f32;
+    var s = 0.0; var bad = 0;
+    for (i in 0..B * S * D) { if (h[i] != h[i]) { bad++; } s += h[i]; }
+    println(f"output shape [{out->shape[0]}, {out->shape[1]}, {out->shape[2]}], mean {s / (B * S * D)}, NaNs {bad}");
+    println(kg_stats(ctx));
+    kg_close(ctx);
+    return bad == 0 ? 0 : 1;
+}

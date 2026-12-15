@@ -1,0 +1,690 @@
+// gfx.kc -- the kgpu graphics engine: a compute-shader renderer written in KGIR, so it runs on every backend (Vulkan, CUDA, Direct3D 12,
+// OpenCL, Metal and the CPU interpreter) and produces the same picture on all of them.
+//   host: matrices, cameras, meshes (cube, plane, sphere, torus, OBJ files), materials, lights, scenes, image writers (PNG, PPM, BMP)
+//   device: vertex transform -> triangle rasterisation into a depth buffer and a visibility (triangle id) buffer with atomics -> per-pixel
+//           deferred shading (perspective-correct interpolation, Lambert + Blinn-Phong, point and directional lights, optional hard shadows,
+//           checker and image textures with bilinear filtering) -> supersampled resolve with tone mapping and gamma.
+// Conventions: right-handed world, y up, camera looks down -z; matrices are row-major float[16] (M[r*4+c]), column vectors; triangles are
+// counter-clockwise seen from outside; depth 0 (near) .. 1 (far); pixel (0,0) is the top-left corner.
+// Author: Divyanshu Sinha (MIT License)
+import "kbx.kc";
+
+// ================================================================== matrices (row-major float[16], column vectors)
+fn gm_new() -> *f32 { let m = alloc(64) as *f32; for (i in 0..16) { m[i] = 0.0; } return m; }
+fn gm_identity() -> *f32 { let m = gm_new(); m[0] = 1.0; m[5] = 1.0; m[10] = 1.0; m[15] = 1.0; return m; }
+fn gm_mul(a: *f32, b: *f32) -> *f32 {
+    let m = gm_new();
+    for (r in 0..4) { for (c in 0..4) { var s = 0.0; for (k in 0..4) { s += a[r * 4 + k] * b[k * 4 + c]; } m[r * 4 + c] = s; } }
+    return m;
+}
+fn gm_translate(x: float, y: float, z: float) -> *f32 { let m = gm_identity(); m[3] = x; m[7] = y; m[11] = z; return m; }
+fn gm_scale(x: float, y: float, z: float) -> *f32 { let m = gm_identity(); m[0] = x; m[5] = y; m[10] = z; return m; }
+fn gm_rotate(ax: float, ay: float, az: float, angle: float) -> *f32 {          // axis (need not be unit length), radians
+    let l = sqrt(ax * ax + ay * ay + az * az); let x = ax / l; let y = ay / l; let z = az / l;
+    let c = cos(angle); let s = sin(angle); let t = 1.0 - c; let m = gm_identity();
+    m[0] = t * x * x + c; m[1] = t * x * y - s * z; m[2] = t * x * z + s * y;
+    m[4] = t * x * y + s * z; m[5] = t * y * y + c; m[6] = t * y * z - s * x;
+    m[8] = t * x * z - s * y; m[9] = t * y * z + s * x; m[10] = t * z * z + c;
+    return m;
+}
+fn gv_norm(v: *float) { let l = sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); if (l > 0.0) { v[0] = v[0] / l; v[1] = v[1] / l; v[2] = v[2] / l; } }
+fn gm_lookat(ex: float, ey: float, ez: float, tx: float, ty: float, tz: float, ux: float, uy: float, uz: float) -> *f32 {
+    var f: float[3] = [tx - ex, ty - ey, tz - ez]; gv_norm(&f[0]);
+    var s: float[3] = [f[1] * uz - f[2] * uy, f[2] * ux - f[0] * uz, f[0] * uy - f[1] * ux]; gv_norm(&s[0]);
+    var u: float[3] = [s[1] * f[2] - s[2] * f[1], s[2] * f[0] - s[0] * f[2], s[0] * f[1] - s[1] * f[0]];
+    let m = gm_identity();
+    m[0] = s[0]; m[1] = s[1]; m[2] = s[2]; m[3] = 0.0 - (s[0] * ex + s[1] * ey + s[2] * ez);
+    m[4] = u[0]; m[5] = u[1]; m[6] = u[2]; m[7] = 0.0 - (u[0] * ex + u[1] * ey + u[2] * ez);
+    m[8] = 0.0 - f[0]; m[9] = 0.0 - f[1]; m[10] = 0.0 - f[2]; m[11] = f[0] * ex + f[1] * ey + f[2] * ez;
+    return m;
+}
+fn gm_perspective(fov_deg: float, aspect: float, near: float, far: float) -> *f32 {
+    let f = 1.0 / tan(fov_deg * 3.14159265358979 / 360.0); let m = gm_new();
+    m[0] = f / aspect; m[5] = f; m[10] = far / (near - far); m[11] = near * far / (near - far); m[14] = -1.0;
+    return m;
+}
+fn gm_ortho(half_height: float, aspect: float, near: float, far: float) -> *f32 {
+    let m = gm_new(); m[0] = 1.0 / (half_height * aspect); m[5] = 1.0 / half_height; m[10] = 1.0 / (near - far); m[11] = near / (near - far); m[15] = 1.0;
+    return m;
+}
+/// the matrix that transforms normals: the cofactor matrix of the upper 3x3 (the inverse transpose up to a scale factor)
+fn gm_normal(m: *f32) -> *f32 {
+    let n = gm_new();
+    let a = m[0]; let b = m[1]; let c = m[2]; let d = m[4]; let e = m[5]; let f = m[6]; let g = m[8]; let h = m[9]; let i = m[10];
+    n[0] = e * i - f * h; n[1] = f * g - d * i; n[2] = d * h - e * g;
+    n[4] = c * h - b * i; n[5] = a * i - c * g; n[6] = b * g - a * h;
+    n[8] = b * f - c * e; n[9] = c * d - a * f; n[10] = a * e - b * d;
+    return n;
+}
+
+// ================================================================== meshes: float arrays pos[3nv], nrm[3nv], uv[2nv], idx[3nt]
+struct GfxMesh { nv: int, nt: int, pos: *f32, nrm: *f32, uv: *f32, idx: *u32 }
+fn gfx_mesh_alloc(nv: int, nt: int) -> *GfxMesh {
+    let m = alloc(sizeof(GfxMesh)) as *GfxMesh; m->nv = nv; m->nt = nt;
+    m->pos = alloc(nv * 12 + 8) as *f32; m->nrm = alloc(nv * 12 + 8) as *f32; m->uv = alloc(nv * 8 + 8) as *f32; m->idx = alloc(nt * 12 + 8) as *u32;
+    return m;
+}
+fn gfx_mesh_free(m: *GfxMesh) { free(m->pos as *u8); free(m->nrm as *u8); free(m->uv as *u8); free(m->idx as *u8); free(m as *u8); }
+fn gfx_vtx(m: *GfxMesh, i: int, x: float, y: float, z: float, nx: float, ny: float, nz: float, u: float, v: float) {
+    m->pos[i * 3] = x; m->pos[i * 3 + 1] = y; m->pos[i * 3 + 2] = z; m->nrm[i * 3] = nx; m->nrm[i * 3 + 1] = ny; m->nrm[i * 3 + 2] = nz; m->uv[i * 2] = u; m->uv[i * 2 + 1] = v;
+}
+fn gfx_tri(m: *GfxMesh, t: int, a: int, b: int, c: int) { m->idx[t * 3] = a as u32; m->idx[t * 3 + 1] = b as u32; m->idx[t * 3 + 2] = c as u32; }
+/// an axis-aligned cube centred on the origin with edge length `size`
+fn gfx_cube(size: float) -> *GfxMesh {
+    let m = gfx_mesh_alloc(24, 12); let h = size * 0.5;
+    // face k: normal n, tangent u, bitangent v (u x v = n), counter-clockwise from outside
+    var nx: float[6] = [1.0, -1.0, 0.0, 0.0, 0.0, 0.0]; var ny: float[6] = [0.0, 0.0, 1.0, -1.0, 0.0, 0.0]; var nz: float[6] = [0.0, 0.0, 0.0, 0.0, 1.0, -1.0];
+    var ux: float[6] = [0.0, 0.0, 1.0, 1.0, 1.0, -1.0]; var uy: float[6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]; var uz: float[6] = [-1.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+    for (k in 0..6) {
+        let vx = ny[k] * uz[k] - nz[k] * uy[k]; let vy = nz[k] * ux[k] - nx[k] * uz[k]; let vz = nx[k] * uy[k] - ny[k] * ux[k];
+        for (c in 0..4) {
+            let su = (c == 1 || c == 2) ? 1.0 : -1.0; let sv = c >= 2 ? 1.0 : -1.0;
+            gfx_vtx(m, k * 4 + c, (nx[k] + su * ux[k] + sv * vx) * h, (ny[k] + su * uy[k] + sv * vy) * h, (nz[k] + su * uz[k] + sv * vz) * h, nx[k], ny[k], nz[k], (su + 1.0) * 0.5, (sv + 1.0) * 0.5);
+        }
+        gfx_tri(m, k * 2, k * 4, k * 4 + 1, k * 4 + 2); gfx_tri(m, k * 2 + 1, k * 4, k * 4 + 2, k * 4 + 3);
+    }
+    return m;
+}
+/// a plane in x / z facing +y, `w` x `d` units, divided into div x div quads; uv covers 0..1
+fn gfx_plane(w: float, d: float, div: int) -> *GfxMesh {
+    let m = gfx_mesh_alloc((div + 1) * (div + 1), div * div * 2);
+    for (j in 0..div + 1) { for (i in 0..div + 1) {
+        let u = i as float / div as float; let v = j as float / div as float;
+        gfx_vtx(m, j * (div + 1) + i, (u - 0.5) * w, 0.0, (v - 0.5) * d, 0.0, 1.0, 0.0, u, v);
+    } }
+    var t = 0;
+    for (j in 0..div) { for (i in 0..div) {
+        let a = j * (div + 1) + i; let b = a + 1; let c = a + div + 1; let e = c + 1;
+        gfx_tri(m, t, a, c, b); gfx_tri(m, t + 1, b, c, e); t += 2;
+    } }
+    return m;
+}
+fn gfx_sphere(r: float, seg: int, rings: int) -> *GfxMesh {
+    let m = gfx_mesh_alloc((seg + 1) * (rings + 1), seg * rings * 2);
+    for (j in 0..rings + 1) { for (i in 0..seg + 1) {
+        let u = i as float / seg as float; let v = j as float / rings as float; let th = v * 3.14159265358979; let ph = u * 6.28318530717959;
+        let x = sin(th) * cos(ph); let y = cos(th); let z = sin(th) * sin(ph);
+        gfx_vtx(m, j * (seg + 1) + i, r * x, r * y, r * z, x, y, z, u, v);
+    } }
+    var t = 0;
+    for (j in 0..rings) { for (i in 0..seg) {
+        let a = j * (seg + 1) + i; let b = a + 1; let c = a + seg + 1; let e = c + 1;
+        gfx_tri(m, t, a, b, c); gfx_tri(m, t + 1, b, e, c); t += 2;
+    } }
+    return m;
+}
+fn gfx_torus(big: float, small: float, seg: int, sides: int) -> *GfxMesh {
+    let m = gfx_mesh_alloc((seg + 1) * (sides + 1), seg * sides * 2);
+    for (j in 0..sides + 1) { for (i in 0..seg + 1) {
+        let u = i as float / seg as float; let v = j as float / sides as float; let a = u * 6.28318530717959; let b = v * 6.28318530717959;
+        let cx = cos(a); let cz = sin(a); let nx = cos(b) * cx; let ny = sin(b); let nz = cos(b) * cz;
+        gfx_vtx(m, j * (seg + 1) + i, (big + small * cos(b)) * cx, small * sin(b), (big + small * cos(b)) * cz, nx, ny, nz, u, v);
+    } }
+    var t = 0;
+    for (j in 0..sides) { for (i in 0..seg) {
+        let a = j * (seg + 1) + i; let b = a + 1; let c = a + seg + 1; let e = c + 1;
+        gfx_tri(m, t, a, c, b); gfx_tri(m, t + 1, b, c, e); t += 2;
+    } }
+    return m;
+}
+/// load a Wavefront OBJ (v, vn, vt, f with any number of corners); every face corner becomes a vertex; missing normals become face normals
+fn gfx_load_obj(path: *u8) -> *GfxMesh {
+    let text = kg_read_file(path);
+    if (text == null) { kg_set_error(f"gfx: cannot read {path}"); return null; }
+    let n = strlen(text);
+    var nv = 0; var nn = 0; var nt = 0; var nf = 0; var corners = 0;
+    var i = 0;
+    while (i < n) {                                              // pass 1: counts
+        if (text[i] == 'v' && text[i + 1] == ' ') { nv++; } else if (text[i] == 'v' && text[i + 1] == 'n') { nn++; } else if (text[i] == 'v' && text[i + 1] == 't') { nt++; }
+        else if (text[i] == 'f' && text[i + 1] == ' ') {
+            var c = 0; var j = i + 1; while (j < n && text[j] != 10) { if (text[j] == ' ' && j + 1 < n && text[j + 1] != ' ' && text[j + 1] != 10 && text[j + 1] != 13) { c++; } j++; }
+            nf += c >= 3 ? c - 2 : 0; corners += c;
+        }
+        while (i < n && text[i] != 10) { i++; } i++;
+    }
+    let pv = alloc(nv * 12 + 12) as *f32; let pn = alloc(nn * 12 + 12) as *f32; let pt = alloc(nt * 8 + 8) as *f32;
+    let m = gfx_mesh_alloc(nf * 3, nf);
+    var iv = 0; var inn = 0; var it = 0; var ot = 0;
+    i = 0;
+    while (i < n) {
+        var ln = i; while (ln < n && text[ln] != 10) { ln++; }
+        let line = alloc(ln - i + 2) as *u8; memcpy(line, text + i, ln - i); line[ln - i] = 0;
+        if (line[0] == 'v' && line[1] == ' ') { var p = line + 2; pv[iv * 3] = atof(p); while (p[0] == ' ') { p = p + 1; } while (p[0] != ' ' && p[0] != 0) { p = p + 1; } pv[iv * 3 + 1] = atof(p); while (p[0] == ' ') { p = p + 1; } while (p[0] != ' ' && p[0] != 0) { p = p + 1; } pv[iv * 3 + 2] = atof(p); iv++; }
+        else if (line[0] == 'v' && line[1] == 'n') { var p = line + 3; pn[inn * 3] = atof(p); while (p[0] == ' ') { p = p + 1; } while (p[0] != ' ' && p[0] != 0) { p = p + 1; } pn[inn * 3 + 1] = atof(p); while (p[0] == ' ') { p = p + 1; } while (p[0] != ' ' && p[0] != 0) { p = p + 1; } pn[inn * 3 + 2] = atof(p); inn++; }
+        else if (line[0] == 'v' && line[1] == 't') { var p = line + 3; pt[it * 2] = atof(p); while (p[0] == ' ') { p = p + 1; } while (p[0] != ' ' && p[0] != 0) { p = p + 1; } pt[it * 2 + 1] = atof(p); it++; }
+        else if (line[0] == 'f' && line[1] == ' ') {
+            var ci: int[64]; var cu: int[64]; var cn: int[64]; var nc = 0;
+            var p = line + 1;
+            while (p[0] != 0 && nc < 64) {
+                while (p[0] == ' ') { p = p + 1; } if (p[0] == 0 || p[0] == 13) { break; }
+                ci[nc] = atoi(p); cu[nc] = 0; cn[nc] = 0;
+                while (p[0] != '/' && p[0] != ' ' && p[0] != 0) { p = p + 1; }
+                if (p[0] == '/') { p = p + 1; if (p[0] != '/') { cu[nc] = atoi(p); } while (p[0] != '/' && p[0] != ' ' && p[0] != 0) { p = p + 1; } if (p[0] == '/') { p = p + 1; cn[nc] = atoi(p); while (p[0] != ' ' && p[0] != 0) { p = p + 1; } } }
+                nc++;
+            }
+            for (k in 1..nc - 1) {
+                let idx3 = alloc(3 * 8) as *int; idx3[0] = 0; idx3[1] = k; idx3[2] = k + 1;
+                var fx: float[3]; var fy: float[3]; var fz: float[3];
+                for (q in 0..3) {
+                    let c = idx3[q]; var vi = ci[c]; if (vi < 0) { vi = nv + vi + 1; } vi = vi - 1;
+                    fx[q] = pv[vi * 3]; fy[q] = pv[vi * 3 + 1]; fz[q] = pv[vi * 3 + 2];
+                }
+                var fnx = (fy[1] - fy[0]) * (fz[2] - fz[0]) - (fz[1] - fz[0]) * (fy[2] - fy[0]); var fny = (fz[1] - fz[0]) * (fx[2] - fx[0]) - (fx[1] - fx[0]) * (fz[2] - fz[0]); var fnz = (fx[1] - fx[0]) * (fy[2] - fy[0]) - (fy[1] - fy[0]) * (fx[2] - fx[0]);
+                let fl = sqrt(fnx * fnx + fny * fny + fnz * fnz); if (fl > 0.0) { fnx = fnx / fl; fny = fny / fl; fnz = fnz / fl; }
+                for (q in 0..3) {
+                    let c = idx3[q]; var vi = ci[c]; if (vi < 0) { vi = nv + vi + 1; } vi = vi - 1;
+                    var ux = 0.0; var uy = 0.0; if (cu[c] != 0) { var ti = cu[c]; if (ti < 0) { ti = nt + ti + 1; } ti = ti - 1; ux = pt[ti * 2]; uy = pt[ti * 2 + 1]; }
+                    var nx = fnx; var ny = fny; var nz = fnz; if (cn[c] != 0) { var ni = cn[c]; if (ni < 0) { ni = nn + ni + 1; } ni = ni - 1; nx = pn[ni * 3]; ny = pn[ni * 3 + 1]; nz = pn[ni * 3 + 2]; }
+                    gfx_vtx(m, ot * 3 + q, pv[vi * 3], pv[vi * 3 + 1], pv[vi * 3 + 2], nx, ny, nz, ux, uy);
+                }
+                gfx_tri(m, ot, ot * 3, ot * 3 + 1, ot * 3 + 2); ot++; free(idx3 as *u8);
+            }
+        }
+        free(line); i = ln + 1;
+    }
+    free(pv as *u8); free(pn as *u8); free(pt as *u8); free(text);
+    m->nv = ot * 3; m->nt = ot;
+    return m;
+}
+
+// ================================================================== scene
+const GFX_MAX_INST = 256; const GFX_MAX_MESH = 32; const GFX_MAX_LIGHT = 16; const GFX_MAX_MAT = 32; const GFX_MAX_TEX = 16;
+const GFX_TEX_NONE = -1; const GFX_TEX_CHECKER = -2;
+struct GfxScene {
+    ctx: *KgCtx,
+    nmesh: int, mesh: int[32],
+    ninst: int, i_mesh: int[256], i_mat: int[256], i_model: float[4096],
+    nmat: int, mat: float[384],                                 // 12 floats: albedo rgb, specular, shininess, emissive, texture, tex scale, colour2 rgb
+    nlight: int, light: float[128],                              // 8 floats: type (0 directional, 1 point), vector, colour * intensity rgb, radius
+    ntex: int, texinfo: float[64], texdata: *u32, texwords: int,
+    ambient: float[3], bg_top: float[3], bg_bot: float[3],
+    shadows: int, cull: int,
+    // built device data
+    built: int, nv: int, nt: int, vin: *KgBuf, vinst: *KgBuf, tri: *KgBuf, texbuf: *KgBuf
+}
+fn gfx_scene(ctx: *KgCtx) -> *GfxScene {
+    let s = alloc(sizeof(GfxScene)) as *GfxScene; memset(s as *u8, 0, sizeof(GfxScene)); s->ctx = ctx;
+    s->ambient[0] = 0.12; s->ambient[1] = 0.12; s->ambient[2] = 0.14;
+    s->bg_top[0] = 0.35; s->bg_top[1] = 0.55; s->bg_top[2] = 0.85; s->bg_bot[0] = 0.85; s->bg_bot[1] = 0.88; s->bg_bot[2] = 0.95;
+    s->cull = 1;
+    return s;
+}
+fn gfx_add_mesh(s: *GfxScene, m: *GfxMesh) -> int { s->mesh[s->nmesh] = m as int; s->built = 0; s->nmesh++; return s->nmesh - 1; }
+/// a material: albedo colour, specular strength, shininess exponent, emissive factor (0 .. 1: that share of the albedo is self-lit)
+fn gfx_material(s: *GfxScene, r: float, g: float, b: float, spec: float, shininess: float, emissive: float) -> int {
+    let k = s->nmat * 12; s->mat[k] = r; s->mat[k + 1] = g; s->mat[k + 2] = b; s->mat[k + 3] = spec; s->mat[k + 4] = shininess; s->mat[k + 5] = emissive;
+    s->mat[k + 6] = -1.0; s->mat[k + 7] = 1.0; s->mat[k + 8] = r; s->mat[k + 9] = g; s->mat[k + 10] = b; s->nmat++; return s->nmat - 1;
+}
+/// make material `m` a checkerboard of its albedo and a second colour, `scale` squares across the uv range
+fn gfx_mat_checker(s: *GfxScene, m: int, r2: float, g2: float, b2: float, scale: float) { let k = m * 12; s->mat[k + 6] = -2.0; s->mat[k + 7] = scale; s->mat[k + 8] = r2; s->mat[k + 9] = g2; s->mat[k + 10] = b2; s->built = 0; }
+/// register an RGBA8 image (w x h, 4 bytes per pixel) as a texture and return its id
+fn gfx_texture(s: *GfxScene, rgba: *u8, w: int, h: int) -> int {
+    let words = w * h; let nd = alloc((s->texwords + words) * 4 + 8) as *u32;
+    if (s->texwords > 0) { memcpy(nd as *u8, s->texdata as *u8, s->texwords * 4); free(s->texdata as *u8); }
+    memcpy((nd as *u8) + s->texwords * 4, rgba, words * 4);
+    s->texinfo[s->ntex * 4] = s->texwords as float; s->texinfo[s->ntex * 4 + 1] = w as float; s->texinfo[s->ntex * 4 + 2] = h as float;
+    s->texdata = nd; s->texwords = s->texwords + words; s->ntex++; s->built = 0; return s->ntex - 1;
+}
+fn gfx_mat_texture(s: *GfxScene, m: int, tex: int, scale: float) { s->mat[m * 12 + 6] = tex as float; s->mat[m * 12 + 7] = scale; }
+fn gfx_add_instance(s: *GfxScene, mesh: int, model: *f32, mat: int) -> int {
+    let k = s->ninst; s->i_mesh[k] = mesh; s->i_mat[k] = mat; for (i in 0..16) { s->i_model[k * 16 + i] = model[i] as float; } s->ninst++; s->built = 0; return k;
+}
+fn gfx_set_model(s: *GfxScene, inst: int, model: *f32) { for (i in 0..16) { s->i_model[inst * 16 + i] = model[i] as float; } }
+fn gfx_directional_light(s: *GfxScene, dx: float, dy: float, dz: float, r: float, g: float, b: float, intensity: float) {
+    let k = s->nlight * 8; var v: float[3] = [0.0 - dx, 0.0 - dy, 0.0 - dz]; gv_norm(&v[0]);            // stored: the direction towards the light
+    s->light[k] = 0.0; s->light[k + 1] = v[0]; s->light[k + 2] = v[1]; s->light[k + 3] = v[2]; s->light[k + 4] = r * intensity; s->light[k + 5] = g * intensity; s->light[k + 6] = b * intensity; s->light[k + 7] = 1.0; s->nlight++;
+}
+fn gfx_point_light(s: *GfxScene, x: float, y: float, z: float, r: float, g: float, b: float, intensity: float, radius: float) {
+    let k = s->nlight * 8; s->light[k] = 1.0; s->light[k + 1] = x; s->light[k + 2] = y; s->light[k + 3] = z; s->light[k + 4] = r * intensity; s->light[k + 5] = g * intensity; s->light[k + 6] = b * intensity; s->light[k + 7] = radius; s->nlight++;
+}
+fn gfx_scene_free(s: *GfxScene) {
+    if (s->built != 0) { kg_buffer_free(s->vin); kg_buffer_free(s->vinst); kg_buffer_free(s->tri); if (s->texbuf != null) { kg_buffer_free(s->texbuf); } }
+    if (s->texdata != null) { free(s->texdata as *u8); }
+    free(s as *u8);
+}
+
+/// upload the static data (vertices, triangle list, textures); done automatically by gfx_render when the scene changed
+fn gfx_build(s: *GfxScene) -> int {
+    if (s->built != 0) { kg_buffer_free(s->vin); kg_buffer_free(s->vinst); kg_buffer_free(s->tri); if (s->texbuf != null) { kg_buffer_free(s->texbuf); s->texbuf = null; } s->built = 0; }
+    var nv = 0; var nt = 0;
+    for (i in 0..s->ninst) { let m = s->mesh[s->i_mesh[i]] as *GfxMesh; nv += m->nv; nt += m->nt; }
+    if (nv == 0 || nt == 0) { kg_set_error("gfx: the scene has no triangles"); return -1; }
+    let vin = alloc(nv * 32 + 8) as *f32; let vinst = alloc(nv * 4 + 8) as *u32; let tri = alloc(nt * 16 + 8) as *u32;
+    var vo = 0; var to = 0;
+    for (i in 0..s->ninst) {
+        let m = s->mesh[s->i_mesh[i]] as *GfxMesh;
+        for (v in 0..m->nv) {
+            for (k in 0..3) { vin[(vo + v) * 8 + k] = m->pos[v * 3 + k]; vin[(vo + v) * 8 + 3 + k] = m->nrm[v * 3 + k]; }
+            vin[(vo + v) * 8 + 6] = m->uv[v * 2]; vin[(vo + v) * 8 + 7] = m->uv[v * 2 + 1]; vinst[vo + v] = i as u32;
+        }
+        for (t in 0..m->nt) { tri[(to + t) * 4] = (m->idx[t * 3] as int + vo) as u32; tri[(to + t) * 4 + 1] = (m->idx[t * 3 + 1] as int + vo) as u32; tri[(to + t) * 4 + 2] = (m->idx[t * 3 + 2] as int + vo) as u32; tri[(to + t) * 4 + 3] = s->i_mat[i] as u32; }
+        vo += m->nv; to += m->nt;
+    }
+    s->vin = kg_buffer_from(s->ctx, vin as *u8, nv * 8); s->vinst = kg_buffer_from(s->ctx, vinst as *u8, nv); s->tri = kg_buffer_from(s->ctx, tri as *u8, nt * 4);
+    if (s->texwords > 0) { s->texbuf = kg_buffer_from(s->ctx, s->texdata as *u8, s->texwords); } else { s->texbuf = kg_buffer(s->ctx, 16); }
+    free(vin as *u8); free(vinst as *u8); free(tri as *u8);
+    s->nv = nv; s->nt = nt; s->built = 1;
+    return 0;
+}
+
+// ================================================================== camera
+struct GfxCam { eye: float[3], target: float[3], up: float[3], fov: float, near: float, far: float, ortho: float }
+fn gfx_camera(ex: float, ey: float, ez: float, tx: float, ty: float, tz: float, fov: float) -> *GfxCam {
+    let c = alloc(sizeof(GfxCam)) as *GfxCam; memset(c as *u8, 0, sizeof(GfxCam));
+    c->eye[0] = ex; c->eye[1] = ey; c->eye[2] = ez; c->target[0] = tx; c->target[1] = ty; c->target[2] = tz; c->up[1] = 1.0; c->fov = fov; c->near = 0.1; c->far = 100.0; c->ortho = 0.0;
+    return c;
+}
+
+// ================================================================== kernels
+fn g_dot(p: *KgProg, ax: int, ay: int, az: int, bx: int, by: int, bz: int) -> int { return kb_fma(p, ax, bx, kb_fma(p, ay, by, kx_mul(p, az, bz))); }
+fn g_idx(p: *KgProg, base: int, k: int) -> int { return kx_au(p, base, k); }
+
+/// vertex transform: world position and normal, screen position, depth, 1/w -> 12 floats per vertex
+fn gfx_prog_vertex() -> *KgProg {
+    let key = 0x47465600; let c = kx_find(key); if (c != null) { return c; }
+    let p = kb_new("gfx_vertex");
+    let vin = kb_buf(p, KT_F32, 1); let vinst = kb_buf(p, KT_U32, 1); let mats = kb_buf(p, KT_F32, 1); let cam = kb_buf(p, KT_F32, 1); let out = kb_buf(p, KT_F32, 0);
+    let nv = kb_scalar(p, KT_U32);
+    let i = kb_gid_linear(p); kb_return_if(p, kx_ge(p, i, nv));
+    let vb = kx_mu(p, i, 8); let inst = kx_ld(p, vinst, i); let mb = kx_mu(p, inst, 32);
+    let px = kx_ld(p, vin, vb); let py = kx_ld(p, vin, g_idx(p, vb, 1)); let pz = kx_ld(p, vin, g_idx(p, vb, 2));
+    let nx = kx_ld(p, vin, g_idx(p, vb, 3)); let ny = kx_ld(p, vin, g_idx(p, vb, 4)); let nz = kx_ld(p, vin, g_idx(p, vb, 5));
+    var w: int[3]; var wn: int[3];
+    for (r in 0..3) {
+        let mr = g_idx(p, mb, r * 4);
+        w[r] = kb_fma(p, kx_ld(p, mats, mr), px, kb_fma(p, kx_ld(p, mats, g_idx(p, mr, 1)), py, kb_fma(p, kx_ld(p, mats, g_idx(p, mr, 2)), pz, kx_ld(p, mats, g_idx(p, mr, 3)))));
+        let nr = g_idx(p, mb, 16 + r * 4);
+        wn[r] = kb_fma(p, kx_ld(p, mats, nr), nx, kb_fma(p, kx_ld(p, mats, g_idx(p, nr, 1)), ny, kx_mul(p, kx_ld(p, mats, g_idx(p, nr, 2)), nz)));
+    }
+    var cl: int[4];
+    for (r in 0..4) { cl[r] = g_dot(p, kx_ld(p, cam, kx_u(p, r * 4)), kx_ld(p, cam, kx_u(p, r * 4 + 1)), kx_ld(p, cam, kx_u(p, r * 4 + 2)), w[0], w[1], w[2]); cl[r] = kx_add(p, cl[r], kx_ld(p, cam, kx_u(p, r * 4 + 3))); }
+    let W = kx_ld(p, cam, kx_u(p, 16)); let H = kx_ld(p, cam, kx_u(p, 17));
+    let ok = kb_gt(p, cl[3], kx_f(p, 1.0e-6));
+    let invw = kb_select(p, ok, kx_div(p, kx_f(p, 1.0), cl[3]), kx_f(p, 0.0));
+    let ndx = kx_mul(p, cl[0], invw); let ndy = kx_mul(p, cl[1], invw); let ndz = kx_mul(p, cl[2], invw);
+    let ob = kx_mu(p, i, 12);
+    kb_store(p, out, ob, kx_mul(p, kb_fma(p, ndx, kx_f(p, 0.5), kx_f(p, 0.5)), W));
+    kb_store(p, out, g_idx(p, ob, 1), kx_mul(p, kx_sub(p, kx_f(p, 0.5), kx_mul(p, ndy, kx_f(p, 0.5))), H));
+    kb_store(p, out, g_idx(p, ob, 2), ndz); kb_store(p, out, g_idx(p, ob, 3), invw);
+    for (r in 0..3) { kb_store(p, out, g_idx(p, ob, 4 + r), w[r]); kb_store(p, out, g_idx(p, ob, 7 + r), wn[r]); }
+    kb_store(p, out, g_idx(p, ob, 10), kx_ld(p, vin, g_idx(p, vb, 6))); kb_store(p, out, g_idx(p, ob, 11), kx_ld(p, vin, g_idx(p, vb, 7)));
+    return kx_put(key, p);
+}
+fn g_edge(p: *KgProg, ax: int, ay: int, bx: int, by: int, cx: int, cy: int) -> int {      // (b - a) x (c - a)
+    return kx_sub(p, kx_mul(p, kx_sub(p, bx, ax), kx_sub(p, cy, ay)), kx_mul(p, kx_sub(p, by, ay), kx_sub(p, cx, ax)));
+}
+/// rasterise one triangle per invocation: pass 0 keeps the nearest depth per pixel (atomic min of the float bits), pass 1 records the
+/// lowest triangle id among those at exactly that depth (so the result does not depend on the order of the invocations)
+fn gfx_prog_raster() -> *KgProg {
+    let key = 0x47465200; let c = kx_find(key); if (c != null) { return c; }
+    let p = kb_new("gfx_raster");
+    let vout = kb_buf(p, KT_F32, 1); let tri = kb_buf(p, KT_U32, 1); let depth = kb_buf(p, KT_U32, 0); let idb = kb_buf(p, KT_U32, 0);
+    let nt = kb_scalar(p, KT_U32); let W = kb_scalar(p, KT_U32); let H = kb_scalar(p, KT_U32); let cull = kb_scalar(p, KT_U32); let pass = kb_scalar(p, KT_U32);
+    let t = kb_gid_linear(p); kb_return_if(p, kx_ge(p, t, nt));
+    var x: int[3]; var y: int[3]; var z: int[3]; var iw: int[3];
+    for (k in 0..3) {
+        let vi = kx_mu(p, kx_ld(p, tri, g_idx(p, kx_mu(p, t, 4), k)), 12);
+        x[k] = kx_ld(p, vout, vi); y[k] = kx_ld(p, vout, g_idx(p, vi, 1)); z[k] = kx_ld(p, vout, g_idx(p, vi, 2)); iw[k] = kx_ld(p, vout, g_idx(p, vi, 3));
+    }
+    kb_return_if(p, kb_lor(p, kb_le(p, iw[0], kx_f(p, 0.0)), kb_lor(p, kb_le(p, iw[1], kx_f(p, 0.0)), kb_le(p, iw[2], kx_f(p, 0.0)))));
+    let area = g_edge(p, x[0], y[0], x[1], y[1], x[2], y[2]);
+    kb_return_if(p, kb_eq(p, area, kx_f(p, 0.0)));
+    kb_return_if(p, kb_land(p, kb_ne(p, cull, kx_u(p, 0)), kb_ge(p, area, kx_f(p, 0.0))));        // front faces are counter-clockwise: negative area with y down
+    let fW = kb_cast(p, KT_F32, W); let fH = kb_cast(p, KT_F32, H);
+    let minx = kb_max(p, kb_floor(p, kb_min(p, x[0], kb_min(p, x[1], x[2]))), kx_f(p, 0.0)); let maxx = kb_min(p, kb_ceil(p, kb_max(p, x[0], kb_max(p, x[1], x[2]))), kx_sub(p, fW, kx_f(p, 1.0)));
+    let miny = kb_max(p, kb_floor(p, kb_min(p, y[0], kb_min(p, y[1], y[2]))), kx_f(p, 0.0)); let maxy = kb_min(p, kb_ceil(p, kb_max(p, y[0], kb_max(p, y[1], y[2]))), kx_sub(p, fH, kx_f(p, 1.0)));
+    kb_return_if(p, kb_lor(p, kb_gt(p, minx, maxx), kb_gt(p, miny, maxy)));
+    let ix0 = kb_cast(p, KT_U32, minx); let ix1 = kx_au(p, kb_cast(p, KT_U32, maxx), 1); let iy0 = kb_cast(p, KT_U32, miny); let iy1 = kx_au(p, kb_cast(p, KT_U32, maxy), 1);
+    let inva = kx_div(p, kx_f(p, 1.0), area);
+    let py = kb_for_begin(p, iy0, iy1);
+    let px = kb_for_begin(p, ix0, ix1);
+    let cx = kx_add(p, kb_cast(p, KT_F32, kx_get(p, px)), kx_f(p, 0.5)); let cy = kx_add(p, kb_cast(p, KT_F32, kx_get(p, py)), kx_f(p, 0.5));
+    let b0 = kx_mul(p, g_edge(p, x[1], y[1], x[2], y[2], cx, cy), inva); let b1 = kx_mul(p, g_edge(p, x[2], y[2], x[0], y[0], cx, cy), inva);
+    let b2 = kx_sub(p, kx_sub(p, kx_f(p, 1.0), b0), b1);
+    let inside = kb_land(p, kb_ge(p, b0, kx_f(p, 0.0)), kb_land(p, kb_ge(p, b1, kx_f(p, 0.0)), kb_ge(p, b2, kx_f(p, 0.0))));
+    let zz = kb_fma(p, b0, z[0], kb_fma(p, b1, z[1], kx_mul(p, b2, z[2])));
+    kb_if(p, kb_land(p, inside, kb_land(p, kb_ge(p, zz, kx_f(p, 0.0)), kb_le(p, zz, kx_f(p, 1.0)))));
+    let pix = kx_add(p, kx_mul(p, kx_get(p, py), W), kx_get(p, px));
+    let zb = kb_bitcast(p, KT_U32, zz);
+    kb_if(p, kb_eq(p, pass, kx_u(p, 0))); kb_atomic_min(p, depth, pix, zb); kb_endif(p);
+    kb_if(p, kb_ne(p, pass, kx_u(p, 0)));
+    kb_if(p, kb_eq(p, kx_ld(p, depth, pix), zb)); kb_atomic_min(p, idb, pix, t); kb_endif(p);
+    kb_endif(p);
+    kb_endif(p);
+    kb_for_end(p, px, kx_u(p, 1));
+    kb_for_end(p, py, kx_u(p, 1));
+    return kx_put(key, p);
+}
+
+fn g_texel(p: *KgProg, tex: int, off: int, w: int, xi: int, yi: int, out: *int) {          // linear rgb in 0..1 of texel (xi, yi) of the texture at `off`
+    let px = kx_ld(p, tex, kx_add(p, off, kx_add(p, kx_mul(p, yi, w), xi)));
+    let k = kx_f(p, 0.00392156862745098);
+    out[0] = kx_mul(p, kb_cast(p, KT_F32, kb_and(p, px, kx_u(p, 255))), k);
+    out[1] = kx_mul(p, kb_cast(p, KT_F32, kb_and(p, kb_shr(p, px, kx_u(p, 8)), kx_u(p, 255))), k);
+    out[2] = kx_mul(p, kb_cast(p, KT_F32, kb_and(p, kb_shr(p, px, kx_u(p, 16)), kx_u(p, 255))), k);
+}
+/// deferred shading: one invocation per pixel
+fn gfx_prog_shade() -> *KgProg {
+    let key = 0x47465300; let c = kx_find(key); if (c != null) { return c; }
+    let p = kb_new("gfx_shade");
+    let vout = kb_buf(p, KT_F32, 1); let tri = kb_buf(p, KT_U32, 1); let idb = kb_buf(p, KT_U32, 1); let par = kb_buf(p, KT_F32, 1); let tex = kb_buf(p, KT_U32, 1); let hdr = kb_buf(p, KT_F32, 0);
+    let npix = kb_scalar(p, KT_U32);
+    let i = kb_gid_linear(p); kb_return_if(p, kx_ge(p, i, npix));
+    let Wf = kx_ld(p, par, kx_u(p, 14)); let Hf = kx_ld(p, par, kx_u(p, 15)); let W = kb_cast(p, KT_U32, Wf);
+    let X = kx_rem(p, i, W); let Y = kx_div(p, i, W);
+    let cx = kx_add(p, kb_cast(p, KT_F32, X), kx_f(p, 0.5)); let cy = kx_add(p, kb_cast(p, KT_F32, Y), kx_f(p, 0.5));
+    let col = kb_var(p, kx_f(p, 0.0)); let cg = kb_var(p, kx_f(p, 0.0)); let cb = kb_var(p, kx_f(p, 0.0));
+    let id = kx_ld(p, idb, i);
+    kb_if(p, kb_eq(p, id, kx_u(p, 0xFFFFFFFF)));
+        let tt = kx_div(p, cy, Hf);
+        kx_set(p, col, kb_mix(p, kx_ld(p, par, kx_u(p, 8)), kx_ld(p, par, kx_u(p, 11)), tt)); kx_set(p, cg, kb_mix(p, kx_ld(p, par, kx_u(p, 9)), kx_ld(p, par, kx_u(p, 12)), tt)); kx_set(p, cb, kb_mix(p, kx_ld(p, par, kx_u(p, 10)), kx_ld(p, par, kx_u(p, 13)), tt));
+    kb_else(p);
+        var vx: int[3]; var vy: int[3]; var iw: int[3]; var vb: int[3];
+        for (k in 0..3) { vb[k] = kx_mu(p, kx_ld(p, tri, g_idx(p, kx_mu(p, id, 4), k)), 12); vx[k] = kx_ld(p, vout, vb[k]); vy[k] = kx_ld(p, vout, g_idx(p, vb[k], 1)); iw[k] = kx_ld(p, vout, g_idx(p, vb[k], 3)); }
+        let inva = kx_div(p, kx_f(p, 1.0), g_edge(p, vx[0], vy[0], vx[1], vy[1], vx[2], vy[2]));
+        let b0 = kx_mul(p, g_edge(p, vx[1], vy[1], vx[2], vy[2], cx, cy), inva); let b1 = kx_mul(p, g_edge(p, vx[2], vy[2], vx[0], vy[0], cx, cy), inva); let b2 = kx_sub(p, kx_sub(p, kx_f(p, 1.0), b0), b1);
+        let q0 = kx_mul(p, b0, iw[0]); let q1 = kx_mul(p, b1, iw[1]); let q2 = kx_mul(p, b2, iw[2]);
+        let isum = kx_div(p, kx_f(p, 1.0), kx_add(p, q0, kx_add(p, q1, q2)));
+        let l0 = kx_mul(p, q0, isum); let l1 = kx_mul(p, q1, isum); let l2 = kx_mul(p, q2, isum);
+        var wp: int[3]; var nn: int[3];
+        for (k in 0..3) {
+            wp[k] = kb_fma(p, l0, kx_ld(p, vout, g_idx(p, vb[0], 4 + k)), kb_fma(p, l1, kx_ld(p, vout, g_idx(p, vb[1], 4 + k)), kx_mul(p, l2, kx_ld(p, vout, g_idx(p, vb[2], 4 + k)))));
+            nn[k] = kb_fma(p, l0, kx_ld(p, vout, g_idx(p, vb[0], 7 + k)), kb_fma(p, l1, kx_ld(p, vout, g_idx(p, vb[1], 7 + k)), kx_mul(p, l2, kx_ld(p, vout, g_idx(p, vb[2], 7 + k)))));
+        }
+        let uu = kb_fma(p, l0, kx_ld(p, vout, g_idx(p, vb[0], 10)), kb_fma(p, l1, kx_ld(p, vout, g_idx(p, vb[1], 10)), kx_mul(p, l2, kx_ld(p, vout, g_idx(p, vb[2], 10)))));
+        let vv = kb_fma(p, l0, kx_ld(p, vout, g_idx(p, vb[0], 11)), kb_fma(p, l1, kx_ld(p, vout, g_idx(p, vb[1], 11)), kx_mul(p, l2, kx_ld(p, vout, g_idx(p, vb[2], 11)))));
+        // material
+        let mb = kx_add(p, kx_u(p, 160), kx_mu(p, kx_ld(p, tri, g_idx(p, kx_mu(p, id, 4), 3)), 12));
+        let ar = kx_ld(p, par, mb); let ag = kx_ld(p, par, g_idx(p, mb, 1)); let ab = kx_ld(p, par, g_idx(p, mb, 2));
+        let sp = kx_ld(p, par, g_idx(p, mb, 3)); let sh = kx_ld(p, par, g_idx(p, mb, 4)); let em = kx_ld(p, par, g_idx(p, mb, 5));
+        let tid = kx_ld(p, par, g_idx(p, mb, 6)); let ts = kx_ld(p, par, g_idx(p, mb, 7));
+        let br = kb_var(p, ar); let bg = kb_var(p, ag); let bb = kb_var(p, ab);
+        kb_if(p, kb_eq(p, tid, kx_f(p, -2.0)));                                           // checker
+            let ci = kx_add(p, kb_cast(p, KT_I32, kb_floor(p, kx_mul(p, uu, ts))), kb_cast(p, KT_I32, kb_floor(p, kx_mul(p, vv, ts))));
+            kb_if(p, kb_ne(p, kb_and(p, ci, kx_i(p, 1)), kx_i(p, 0)));
+                kx_set(p, br, kx_ld(p, par, g_idx(p, mb, 8))); kx_set(p, bg, kx_ld(p, par, g_idx(p, mb, 9))); kx_set(p, bb, kx_ld(p, par, g_idx(p, mb, 10)));
+            kb_endif(p);
+        kb_endif(p);
+        kb_if(p, kb_ge(p, tid, kx_f(p, 0.0)));                                            // image texture, bilinear, wrapping, v up
+            let ti = kx_mu(p, kb_cast(p, KT_U32, tid), 4); let toff = kb_cast(p, KT_U32, kx_ld(p, par, kx_au(p, ti, 544)));
+            let tw = kb_cast(p, KT_U32, kx_ld(p, par, kx_au(p, ti, 545))); let th = kb_cast(p, KT_U32, kx_ld(p, par, kx_au(p, ti, 546)));
+            let su = kx_mul(p, uu, ts); let sv = kx_sub(p, kx_f(p, 1.0), kx_mul(p, vv, ts));
+            let fu = kx_sub(p, su, kb_floor(p, su)); let fv = kx_sub(p, sv, kb_floor(p, sv));
+            let tx = kx_sub(p, kx_mul(p, fu, kb_cast(p, KT_F32, tw)), kx_f(p, 0.5)); let ty = kx_sub(p, kx_mul(p, fv, kb_cast(p, KT_F32, th)), kx_f(p, 0.5));
+            let x0f = kb_floor(p, tx); let y0f = kb_floor(p, ty); let fx = kx_sub(p, tx, x0f); let fy = kx_sub(p, ty, y0f);
+            let wi = kb_cast(p, KT_I32, tw); let hi = kb_cast(p, KT_I32, th);
+            let x0 = kb_cast(p, KT_U32, kx_rem(p, kx_add(p, kx_rem(p, kb_cast(p, KT_I32, x0f), wi), wi), wi)); let x1 = kb_cast(p, KT_U32, kx_rem(p, kx_add(p, kx_rem(p, kx_add(p, kb_cast(p, KT_I32, x0f), kx_i(p, 1)), wi), wi), wi));
+            let y0 = kb_cast(p, KT_U32, kx_rem(p, kx_add(p, kx_rem(p, kb_cast(p, KT_I32, y0f), hi), hi), hi)); let y1 = kb_cast(p, KT_U32, kx_rem(p, kx_add(p, kx_rem(p, kx_add(p, kb_cast(p, KT_I32, y0f), kx_i(p, 1)), hi), hi), hi));
+            var t00: int[3]; var t10: int[3]; var t01: int[3]; var t11: int[3];
+            g_texel(p, tex, toff, tw, x0, y0, &t00[0]); g_texel(p, tex, toff, tw, x1, y0, &t10[0]); g_texel(p, tex, toff, tw, x0, y1, &t01[0]); g_texel(p, tex, toff, tw, x1, y1, &t11[0]);
+            let tc0 = kb_mix(p, kb_mix(p, t00[0], t10[0], fx), kb_mix(p, t01[0], t11[0], fx), fy); let tc1 = kb_mix(p, kb_mix(p, t00[1], t10[1], fx), kb_mix(p, t01[1], t11[1], fx), fy); let tc2 = kb_mix(p, kb_mix(p, t00[2], t10[2], fx), kb_mix(p, t01[2], t11[2], fx), fy);
+            kx_set(p, br, kx_mul(p, ar, tc0)); kx_set(p, bg, kx_mul(p, ag, tc1)); kx_set(p, bb, kx_mul(p, ab, tc2));
+        kb_endif(p);
+        // vectors
+        let nl = kb_rsqrt(p, kx_add(p, g_dot(p, nn[0], nn[1], nn[2], nn[0], nn[1], nn[2]), kx_f(p, 1.0e-20)));
+        let n0 = kx_mul(p, nn[0], nl); let n1 = kx_mul(p, nn[1], nl); let n2 = kx_mul(p, nn[2], nl);
+        let ex = kx_sub(p, kx_ld(p, par, kx_u(p, 0)), wp[0]); let ey = kx_sub(p, kx_ld(p, par, kx_u(p, 1)), wp[1]); let ez = kx_sub(p, kx_ld(p, par, kx_u(p, 2)), wp[2]);
+        let el = kb_rsqrt(p, kx_add(p, g_dot(p, ex, ey, ez, ex, ey, ez), kx_f(p, 1.0e-20)));
+        let v0 = kx_mul(p, ex, el); let v1 = kx_mul(p, ey, el); let v2 = kx_mul(p, ez, el);
+        let flip = kb_select(p, kb_lt(p, g_dot(p, n0, n1, n2, v0, v1, v2), kx_f(p, 0.0)), kx_f(p, -1.0), kx_f(p, 1.0));                                   // two-sided
+        let N0 = kx_mul(p, n0, flip); let N1 = kx_mul(p, n1, flip); let N2 = kx_mul(p, n2, flip);
+        let ar_ = kx_ld(p, par, kx_u(p, 3)); let ag_ = kx_ld(p, par, kx_u(p, 4)); let ab_ = kx_ld(p, par, kx_u(p, 5));
+        kx_set(p, col, kx_mul(p, kx_get(p, br), kx_add(p, ar_, em))); kx_set(p, cg, kx_mul(p, kx_get(p, bg), kx_add(p, ag_, em))); kx_set(p, cb, kx_mul(p, kx_get(p, bb), kx_add(p, ab_, em)));
+        let nlights = kb_cast(p, KT_U32, kx_ld(p, par, kx_u(p, 6))); let shadows = kb_gt(p, kx_ld(p, par, kx_u(p, 7)), kx_f(p, 0.5)); let ntri = kb_cast(p, KT_U32, kx_ld(p, par, kx_u(p, 16)));
+        let li = kb_for_begin(p, kx_u(p, 0), nlights);
+        let lb = kx_au(p, kx_mu(p, kx_get(p, li), 8), 32);
+        let ltype = kx_ld(p, par, lb);
+        let isdir = kb_lt(p, ltype, kx_f(p, 0.5));
+        let dx = kb_select(p, isdir, kx_ld(p, par, g_idx(p, lb, 1)), kx_sub(p, kx_ld(p, par, g_idx(p, lb, 1)), wp[0]));
+        let dy = kb_select(p, isdir, kx_ld(p, par, g_idx(p, lb, 2)), kx_sub(p, kx_ld(p, par, g_idx(p, lb, 2)), wp[1]));
+        let dz = kb_select(p, isdir, kx_ld(p, par, g_idx(p, lb, 3)), kx_sub(p, kx_ld(p, par, g_idx(p, lb, 3)), wp[2]));
+        let d2 = g_dot(p, dx, dy, dz, dx, dy, dz); let dl = kb_sqrt(p, kx_add(p, d2, kx_f(p, 1.0e-20)));
+        let L0 = kx_div(p, dx, dl); let L1 = kx_div(p, dy, dl); let L2 = kx_div(p, dz, dl);
+        let rad = kx_ld(p, par, g_idx(p, lb, 7));
+        let atten = kb_select(p, isdir, kx_f(p, 1.0), kx_div(p, kx_f(p, 1.0), kx_add(p, kx_f(p, 1.0), kx_div(p, d2, kx_mul(p, rad, rad)))));
+        let maxd = kb_select(p, isdir, kx_f(p, 1.0e30), dl);
+        let diff = kb_max(p, g_dot(p, N0, N1, N2, L0, L1, L2), kx_f(p, 0.0));
+        let h0 = kx_add(p, L0, v0); let h1 = kx_add(p, L1, v1); let h2 = kx_add(p, L2, v2);
+        let hl = kb_rsqrt(p, kx_add(p, g_dot(p, h0, h1, h2, h0, h1, h2), kx_f(p, 1.0e-20)));
+        let ndh = kb_max(p, g_dot(p, kx_mul(p, h0, hl), kx_mul(p, h1, hl), kx_mul(p, h2, hl), N0, N1, N2), kx_f(p, 0.0));
+        let spec = kb_select(p, kb_gt(p, ndh, kx_f(p, 0.0)), kx_mul(p, kb_pow(p, ndh, sh), sp), kx_f(p, 0.0));
+        // hard shadow: any triangle between the surface and the light (Moller-Trumbore)
+        let occ = kb_var(p, kx_u(p, 0));
+        kb_if(p, kb_land(p, shadows, kb_gt(p, diff, kx_f(p, 0.0))));
+            let o0 = kb_fma(p, N0, kx_f(p, 1.0e-3), wp[0]); let o1 = kb_fma(p, N1, kx_f(p, 1.0e-3), wp[1]); let o2 = kb_fma(p, N2, kx_f(p, 1.0e-3), wp[2]);
+            let k2 = kb_var(p, kx_u(p, 0));
+            kb_loop(p);
+            kb_break_if(p, kb_lor(p, kx_ge(p, kx_get(p, k2), ntri), kb_ne(p, kx_get(p, occ), kx_u(p, 0))));
+            let tk = kx_get(p, k2);
+            kb_if(p, kb_ne(p, tk, id));
+                var tp: int[9];
+                for (q in 0..3) {
+                    let wb = kx_mu(p, kx_ld(p, tri, g_idx(p, kx_mu(p, tk, 4), q)), 12);
+                    tp[q * 3] = kx_ld(p, vout, g_idx(p, wb, 4)); tp[q * 3 + 1] = kx_ld(p, vout, g_idx(p, wb, 5)); tp[q * 3 + 2] = kx_ld(p, vout, g_idx(p, wb, 6));
+                }
+                let e10 = kx_sub(p, tp[3], tp[0]); let e11 = kx_sub(p, tp[4], tp[1]); let e12 = kx_sub(p, tp[5], tp[2]);
+                let e20 = kx_sub(p, tp[6], tp[0]); let e21 = kx_sub(p, tp[7], tp[1]); let e22 = kx_sub(p, tp[8], tp[2]);
+                let hx = kx_sub(p, kx_mul(p, L1, e22), kx_mul(p, L2, e21)); let hy = kx_sub(p, kx_mul(p, L2, e20), kx_mul(p, L0, e22)); let hz = kx_sub(p, kx_mul(p, L0, e21), kx_mul(p, L1, e20));
+                let aa = g_dot(p, e10, e11, e12, hx, hy, hz);
+                kb_if(p, kb_gt(p, kb_abs(p, aa), kx_f(p, 1.0e-9)));
+                    let f = kx_div(p, kx_f(p, 1.0), aa);
+                    let s0 = kx_sub(p, o0, tp[0]); let s1 = kx_sub(p, o1, tp[1]); let s2 = kx_sub(p, o2, tp[2]);
+                    let u = kx_mul(p, f, g_dot(p, s0, s1, s2, hx, hy, hz));
+                    kb_if(p, kb_land(p, kb_ge(p, u, kx_f(p, 0.0)), kb_le(p, u, kx_f(p, 1.0))));
+                        let qx = kx_sub(p, kx_mul(p, s1, e12), kx_mul(p, s2, e11)); let qy = kx_sub(p, kx_mul(p, s2, e10), kx_mul(p, s0, e12)); let qz = kx_sub(p, kx_mul(p, s0, e11), kx_mul(p, s1, e10));
+                        let v = kx_mul(p, f, g_dot(p, L0, L1, L2, qx, qy, qz));
+                        kb_if(p, kb_land(p, kb_ge(p, v, kx_f(p, 0.0)), kb_le(p, kx_add(p, u, v), kx_f(p, 1.0))));
+                            let tt2 = kx_mul(p, f, g_dot(p, e20, e21, e22, qx, qy, qz));
+                            kb_if(p, kb_land(p, kb_gt(p, tt2, kx_f(p, 1.0e-4)), kb_lt(p, tt2, maxd))); kx_set(p, occ, kx_u(p, 1)); kb_endif(p);
+                        kb_endif(p);
+                    kb_endif(p);
+                kb_endif(p);
+            kb_endif(p);
+            kx_set(p, k2, kx_au(p, kx_get(p, k2), 1));
+            kb_endloop(p);
+        kb_endif(p);
+        let lit = kb_select(p, kb_ne(p, kx_get(p, occ), kx_u(p, 0)), kx_f(p, 0.0), kx_mul(p, atten, kx_f(p, 1.0)));
+        let lr = kx_ld(p, par, g_idx(p, lb, 4)); let lg = kx_ld(p, par, g_idx(p, lb, 5)); let lbb = kx_ld(p, par, g_idx(p, lb, 6));
+        kx_set(p, col, kb_fma(p, kx_mul(p, lr, lit), kb_fma(p, kx_get(p, br), diff, spec), kx_get(p, col)));
+        kx_set(p, cg, kb_fma(p, kx_mul(p, lg, lit), kb_fma(p, kx_get(p, bg), diff, spec), kx_get(p, cg)));
+        kx_set(p, cb, kb_fma(p, kx_mul(p, lbb, lit), kb_fma(p, kx_get(p, bb), diff, spec), kx_get(p, cb)));
+        kb_for_end(p, li, kx_u(p, 1));
+    kb_endif(p);
+    let ob = kx_mu(p, i, 3);
+    kb_store(p, hdr, ob, kx_get(p, col)); kb_store(p, hdr, g_idx(p, ob, 1), kx_get(p, cg)); kb_store(p, hdr, g_idx(p, ob, 2), kx_get(p, cb));
+    return kx_put(key, p);
+}
+/// resolve: average the ssaa x ssaa samples of each pixel, tone map, gamma, pack to RGBA8
+fn g_chan(p: *KgProg, v: int, mode: int) -> int {
+    var c = v;
+    c = kb_select(p, kb_eq(p, mode, kx_u(p, 2)), kx_div(p, c, kx_add(p, c, kx_f(p, 1.0))), c);
+    let gam = kb_exp(p, kx_mul(p, kb_log(p, kb_max(p, c, kx_f(p, 0.0))), kx_f(p, 0.45454545454545453)));
+    c = kb_select(p, kb_ne(p, mode, kx_u(p, 0)), gam, c);
+    c = kb_min(p, kb_max(p, c, kx_f(p, 0.0)), kx_f(p, 1.0));
+    return kb_cast(p, KT_U32, kb_floor(p, kb_fma(p, c, kx_f(p, 255.0), kx_f(p, 0.5))));
+}
+fn gfx_prog_resolve() -> *KgProg {
+    let key = 0x47465800; let c = kx_find(key); if (c != null) { return c; }
+    let p = kb_new("gfx_resolve");
+    let hdr = kb_buf(p, KT_F32, 1); let out = kb_buf(p, KT_U32, 0);
+    let ow = kb_scalar(p, KT_U32); let oh = kb_scalar(p, KT_U32); let k = kb_scalar(p, KT_U32); let mode = kb_scalar(p, KT_U32); let expo = kb_scalar(p, KT_F32);
+    let i = kb_gid_linear(p); kb_return_if(p, kx_ge(p, i, kx_mul(p, ow, oh)));
+    let ox = kx_rem(p, i, ow); let oy = kx_div(p, i, ow);
+    let r = kb_var(p, kx_f(p, 0.0)); let g = kb_var(p, kx_f(p, 0.0)); let b = kb_var(p, kx_f(p, 0.0));
+    let dy = kb_for_begin(p, kx_u(p, 0), k);
+    let dx = kb_for_begin(p, kx_u(p, 0), k);
+    let sidx = kx_mu(p, kx_add(p, kx_mul(p, kx_add(p, kx_mul(p, oy, k), kx_get(p, dy)), kx_mul(p, ow, k)), kx_add(p, kx_mul(p, ox, k), kx_get(p, dx))), 3);
+    kx_set(p, r, kx_add(p, kx_get(p, r), kx_ld(p, hdr, sidx))); kx_set(p, g, kx_add(p, kx_get(p, g), kx_ld(p, hdr, g_idx(p, sidx, 1)))); kx_set(p, b, kx_add(p, kx_get(p, b), kx_ld(p, hdr, g_idx(p, sidx, 2))));
+    kb_for_end(p, dx, kx_u(p, 1)); kb_for_end(p, dy, kx_u(p, 1));
+    let inv = kx_div(p, expo, kb_cast(p, KT_F32, kx_mul(p, k, k)));
+    let R = g_chan(p, kx_mul(p, kx_get(p, r), inv), mode); let G = g_chan(p, kx_mul(p, kx_get(p, g), inv), mode); let B = g_chan(p, kx_mul(p, kx_get(p, b), inv), mode);
+    kb_store(p, out, i, kb_or(p, kb_or(p, R, kb_shl(p, G, kx_u(p, 8))), kb_or(p, kb_shl(p, B, kx_u(p, 16)), kx_u(p, 0xFF000000))));
+    return kx_put(key, p);
+}
+
+// ================================================================== rendering
+const GFX_TONE_NONE = 0; const GFX_TONE_GAMMA = 1; const GFX_TONE_REINHARD = 2;
+/// render the scene into a new device buffer of w x h RGBA8 pixels (u32 per pixel, byte order R, G, B, A); the caller frees it.
+/// ssaa: samples per pixel along each axis (1 = none, 2 = 4 samples, ...).  tone: GFX_TONE_*.  exposure scales the linear colour.
+fn gfx_render(s: *GfxScene, cam: *GfxCam, w: int, h: int, ssaa: int, tone: int, exposure: float) -> *KgBuf {
+    let ctx = s->ctx;
+    if (w < 1 || h < 1 || ssaa < 1) { kg_set_error("gfx: bad image size"); return null; }
+    if (s->built == 0 && gfx_build(s) != 0) { return null; }
+    let RW = w * ssaa; let RH = h * ssaa; let npix = RW * RH;
+    // matrices
+    let V = gm_lookat(cam->eye[0], cam->eye[1], cam->eye[2], cam->target[0], cam->target[1], cam->target[2], cam->up[0], cam->up[1], cam->up[2]);
+    let aspect = w as float / h as float;
+    let P = cam->ortho > 0.0 ? gm_ortho(cam->ortho, aspect, cam->near, cam->far) : gm_perspective(cam->fov, aspect, cam->near, cam->far);
+    let VP = gm_mul(P, V);
+    let camh = alloc(24 * 4) as *f32; for (i in 0..24) { camh[i] = 0.0; } for (i in 0..16) { camh[i] = VP[i]; } camh[16] = RW as float; camh[17] = RH as float;
+    let mh = alloc(s->ninst * 32 * 4 + 8) as *f32;
+    for (k in 0..s->ninst) {
+        let m = gm_new(); for (i in 0..16) { m[i] = s->i_model[k * 16 + i] as f32; }
+        let nm = gm_normal(m);
+        for (i in 0..16) { mh[k * 32 + i] = m[i]; mh[k * 32 + 16 + i] = nm[i]; }
+        free(m as *u8); free(nm as *u8);
+    }
+    let par = alloc(640 * 4) as *f32; for (i in 0..640) { par[i] = 0.0; }
+    par[0] = cam->eye[0] as f32; par[1] = cam->eye[1] as f32; par[2] = cam->eye[2] as f32;
+    for (k in 0..3) { par[3 + k] = s->ambient[k] as f32; par[8 + k] = s->bg_top[k] as f32; par[11 + k] = s->bg_bot[k] as f32; }
+    par[6] = s->nlight as f32; par[7] = s->shadows as f32; par[14] = RW as f32; par[15] = RH as f32; par[16] = s->nt as f32;
+    for (i in 0..s->nlight * 8) { par[32 + i] = s->light[i] as f32; }
+    for (i in 0..s->nmat * 12) { par[160 + i] = s->mat[i] as f32; }
+    for (i in 0..s->ntex * 4) { par[544 + i] = s->texinfo[i] as f32; }
+    let bcam = kg_buffer_from(ctx, camh as *u8, 24); let bmat = kg_buffer_from(ctx, mh as *u8, s->ninst * 32); let bpar = kg_buffer_from(ctx, par as *u8, 640);
+    free(camh as *u8); free(mh as *u8); free(par as *u8); free(V as *u8); free(P as *u8); free(VP as *u8);
+    let vout = kg_tmp(ctx, s->nv * 12 * 4); let depth = kg_tmp(ctx, npix * 4); let idb = kg_tmp(ctx, npix * 4); let hdr = kg_tmp(ctx, npix * 12);
+    let out = kg_buffer(ctx, w * h * 4);
+    var r = 0;
+    if (vout == null || depth == null || idb == null || hdr == null || out == null) { r = -1; }
+    if (r == 0) {
+        let a = kg_args(); kg_arg_buf(a, s->vin); kg_arg_buf(a, s->vinst); kg_arg_buf(a, bmat); kg_arg_buf(a, bcam); kg_arg_buf(a, vout); kg_arg_u32(a, s->nv);
+        r = kx_run_1d(ctx, gfx_prog_vertex(), a, s->nv);
+    }
+    if (r == 0) { r = kg_fill_u32(ctx, depth, npix, 0x7F7FFFFF); }
+    if (r == 0) { r = kg_fill_u32(ctx, idb, npix, 0xFFFFFFFF); }
+    for (pass in 0..2) {
+        if (r != 0) { break; }
+        let a = kg_args(); kg_arg_buf(a, vout); kg_arg_buf(a, s->tri); kg_arg_buf(a, depth); kg_arg_buf(a, idb);
+        kg_arg_u32(a, s->nt); kg_arg_u32(a, RW); kg_arg_u32(a, RH); kg_arg_u32(a, s->cull); kg_arg_u32(a, pass);
+        r = kx_run_1d(ctx, gfx_prog_raster(), a, s->nt);
+    }
+    if (r == 0) {
+        let a = kg_args(); kg_arg_buf(a, vout); kg_arg_buf(a, s->tri); kg_arg_buf(a, idb); kg_arg_buf(a, bpar); kg_arg_buf(a, s->texbuf); kg_arg_buf(a, hdr); kg_arg_u32(a, npix);
+        r = kx_run_1d(ctx, gfx_prog_shade(), a, npix);
+    }
+    if (r == 0) {
+        let a = kg_args(); kg_arg_buf(a, hdr); kg_arg_buf(a, out); kg_arg_u32(a, w); kg_arg_u32(a, h); kg_arg_u32(a, ssaa); kg_arg_u32(a, tone); kg_arg_f32(a, exposure);
+        r = kx_run_1d(ctx, gfx_prog_resolve(), a, w * h);
+    }
+    kg_tmp_release(vout); kg_tmp_release(depth); kg_tmp_release(idb); kg_tmp_release(hdr);
+    kg_buffer_free(bcam); kg_buffer_free(bmat); kg_buffer_free(bpar);
+    if (r != 0) { if (out != null) { kg_buffer_free(out); } return null; }
+    return out;
+}
+/// render and download: a new host block of w * h * 4 bytes (R, G, B, A per pixel), free it with free()
+fn gfx_render_rgba(s: *GfxScene, cam: *GfxCam, w: int, h: int, ssaa: int, tone: int, exposure: float) -> *u8 {
+    let b = gfx_render(s, cam, w, h, ssaa, tone, exposure);
+    if (b == null) { return null; }
+    let px = kg_to_host(b, w * h * 4);
+    kg_buffer_free(b);
+    return px;
+}
+
+// ================================================================== image files
+var gx_crc: int[256]; var gx_crc_ready: int;
+fn gx_crc_update(crc: int, p: *u8, n: int) -> int {
+    if (gx_crc_ready == 0) { for (i in 0..256) { var c = i; for (k in 0..8) { c = (c & 1) != 0 ? (0xEDB88320 ^ (c >> 1)) : (c >> 1); } gx_crc[i] = c; } gx_crc_ready = 1; }
+    var c = crc; for (i in 0..n) { c = gx_crc[(c ^ p[i]) & 255] ^ (c >> 8); } return c;
+}
+fn gx_be32(p: *u8, off: int, v: int) { p[off] = ((v >> 24) & 255) as u8; p[off + 1] = ((v >> 16) & 255) as u8; p[off + 2] = ((v >> 8) & 255) as u8; p[off + 3] = (v & 255) as u8; }
+/// write RGBA8 pixels as a PNG (RGB, 8 bit, "stored" deflate blocks: valid and universally readable, not compressed)
+fn gfx_save_png(path: *u8, rgba: *u8, w: int, h: int) -> bool {
+    let rowlen = w * 3 + 1; let raw = rowlen * h;
+    let nblocks = (raw + 65534) / 65535;
+    let zlen = 2 + raw + nblocks * 5 + 4;
+    let total = 8 + 25 + (12 + zlen) + 12;
+    let o = alloc(total + 16) as *u8; var pos = 0;
+    var sig: int[8] = [137, 80, 78, 71, 13, 10, 26, 10]; for (i in 0..8) { o[pos] = sig[i] as u8; pos++; }
+    gx_be32(o, pos, 13); pos += 4; let ih = pos; o[pos] = 'I'; o[pos + 1] = 'H'; o[pos + 2] = 'D'; o[pos + 3] = 'R'; pos += 4;
+    gx_be32(o, pos, w); gx_be32(o, pos + 4, h); o[pos + 8] = 8; o[pos + 9] = 2; o[pos + 10] = 0; o[pos + 11] = 0; o[pos + 12] = 0; pos += 13;
+    gx_be32(o, pos, gx_crc_update(0xFFFFFFFF, o + ih, 17) ^ 0xFFFFFFFF); pos += 4;
+    gx_be32(o, pos, zlen); pos += 4; let id = pos; o[pos] = 'I'; o[pos + 1] = 'D'; o[pos + 2] = 'A'; o[pos + 3] = 'T'; pos += 4;
+    o[pos] = 0x78; o[pos + 1] = 0x01; pos += 2;
+    var a1 = 1; var a2 = 0; var done = 0;
+    while (done < raw) {
+        var n = raw - done; if (n > 65535) { n = 65535; }
+        o[pos] = (done + n >= raw ? 1 : 0) as u8; o[pos + 1] = (n & 255) as u8; o[pos + 2] = ((n >> 8) & 255) as u8; o[pos + 3] = ((~n) & 255) as u8; o[pos + 4] = (((~n) >> 8) & 255) as u8; pos += 5;
+        for (k in 0..n) {
+            let q = done + k; let row = q / rowlen; let col = q % rowlen;
+            var v = 0; if (col > 0) { let c = col - 1; v = rgba[(row * w + c / 3) * 4 + c % 3] as int; }
+            o[pos] = v as u8; pos++; a1 = (a1 + v) % 65521; a2 = (a2 + a1) % 65521;
+        }
+        done += n;
+    }
+    gx_be32(o, pos, (a2 << 16) | a1); pos += 4;
+    gx_be32(o, pos, gx_crc_update(0xFFFFFFFF, o + id, 4 + zlen) ^ 0xFFFFFFFF); pos += 4;
+    gx_be32(o, pos, 0); pos += 4; let ie = pos; o[pos] = 'I'; o[pos + 1] = 'E'; o[pos + 2] = 'N'; o[pos + 3] = 'D'; pos += 4; gx_be32(o, pos, gx_crc_update(0xFFFFFFFF, o + ie, 4) ^ 0xFFFFFFFF); pos += 4;
+    let ok = kg_save_file(path, o, pos); free(o); return ok;
+}
+fn gfx_save_ppm(path: *u8, rgba: *u8, w: int, h: int) -> bool {
+    let hd = f"P6\n{w} {h}\n255\n"; let hl = strlen(hd);
+    let o = alloc(hl + w * h * 3 + 8) as *u8; memcpy(o, hd, hl);
+    for (i in 0..w * h) { o[hl + i * 3] = rgba[i * 4]; o[hl + i * 3 + 1] = rgba[i * 4 + 1]; o[hl + i * 3 + 2] = rgba[i * 4 + 2]; }
+    let ok = kg_save_file(path, o, hl + w * h * 3); free(o); return ok;
+}
+fn gfx_save_bmp(path: *u8, rgba: *u8, w: int, h: int) -> bool {
+    let rs = (w * 3 + 3) & ~3; let size = 54 + rs * h; let o = alloc(size + 8) as *u8; memset(o, 0, size);
+    o[0] = 'B'; o[1] = 'M'; o[2] = (size & 255) as u8; o[3] = ((size >> 8) & 255) as u8; o[4] = ((size >> 16) & 255) as u8; o[5] = ((size >> 24) & 255) as u8; o[10] = 54; o[14] = 40;
+    o[18] = (w & 255) as u8; o[19] = ((w >> 8) & 255) as u8; o[22] = (h & 255) as u8; o[23] = ((h >> 8) & 255) as u8; o[26] = 1; o[28] = 24;
+    for (y in 0..h) { for (x in 0..w) { let s = ((h - 1 - y) * w + x) * 4; let d = 54 + y * rs + x * 3; o[d] = rgba[s + 2]; o[d + 1] = rgba[s + 1]; o[d + 2] = rgba[s]; } }
+    let ok = kg_save_file(path, o, size); free(o); return ok;
+}
+
+// ================================================================== demo scenes
+/// "showcase", "spheres" or "cornell"
+fn gfx_demo_scene(ctx: *KgCtx, name: *u8) -> *GfxScene {
+    let s = gfx_scene(ctx);
+    if (strcmp(name, "cornell") == 0) {
+        let cube = gfx_add_mesh(s, gfx_cube(1.0)); let sph = gfx_add_mesh(s, gfx_sphere(1.0, 32, 16));
+        let white = gfx_material(s, 0.8, 0.8, 0.8, 0.05, 16.0, 0.0); let red = gfx_material(s, 0.8, 0.12, 0.1, 0.05, 16.0, 0.0); let green = gfx_material(s, 0.15, 0.7, 0.15, 0.05, 16.0, 0.0);
+        let lampm = gfx_material(s, 1.0, 0.95, 0.8, 0.0, 1.0, 1.0); let metal = gfx_material(s, 0.9, 0.9, 0.95, 0.8, 80.0, 0.0);
+        gfx_add_instance(s, cube, gm_mul(gm_translate(0.0, -2.0, 0.0), gm_scale(4.0, 0.1, 4.0)), white);       // floor
+        gfx_add_instance(s, cube, gm_mul(gm_translate(0.0, 2.0, 0.0), gm_scale(4.0, 0.1, 4.0)), white);        // ceiling
+        gfx_add_instance(s, cube, gm_mul(gm_translate(0.0, 0.0, -2.0), gm_scale(4.0, 4.0, 0.1)), white);       // back
+        gfx_add_instance(s, cube, gm_mul(gm_translate(-2.0, 0.0, 0.0), gm_scale(0.1, 4.0, 4.0)), red);         // left
+        gfx_add_instance(s, cube, gm_mul(gm_translate(2.0, 0.0, 0.0), gm_scale(0.1, 4.0, 4.0)), green);        // right
+        gfx_add_instance(s, cube, gm_mul(gm_translate(-0.7, -1.0, -0.6), gm_mul(gm_rotate(0.0, 1.0, 0.0, 0.5), gm_scale(1.1, 2.0, 1.1))), white);
+        gfx_add_instance(s, sph, gm_mul(gm_translate(0.8, -1.3, 0.5), gm_scale(0.7, 0.7, 0.7)), metal);
+        gfx_add_instance(s, cube, gm_mul(gm_translate(0.0, 1.93, 0.0), gm_scale(1.2, 0.05, 1.2)), lampm);
+        gfx_point_light(s, 0.0, 1.6, 0.0, 1.0, 0.93, 0.8, 1.1, 3.0);
+        s->ambient[0] = 0.04; s->ambient[1] = 0.04; s->ambient[2] = 0.04; s->bg_top[0] = 0.0; s->bg_top[1] = 0.0; s->bg_top[2] = 0.0; s->bg_bot[0] = 0.0; s->bg_bot[1] = 0.0; s->bg_bot[2] = 0.0; s->shadows = 1;
+    } else if (strcmp(name, "spheres") == 0) {
+        let sph = gfx_add_mesh(s, gfx_sphere(0.45, 32, 16)); let ground = gfx_add_mesh(s, gfx_plane(14.0, 14.0, 4));
+        let gm = gfx_material(s, 0.8, 0.8, 0.8, 0.0, 1.0, 0.0); gfx_mat_checker(s, gm, 0.25, 0.25, 0.3, 8.0);
+        gfx_add_instance(s, ground, gm_translate(0.0, -0.5, 0.0), gm);
+        for (j in 0..4) { for (i in 0..6) {
+            let mt = gfx_material(s, 0.2 + 0.13 * i as float, 0.35, 0.9 - 0.13 * i as float, 0.9, 4.0 + 14.0 * (i + j * 6) as float, 0.0);
+            gfx_add_instance(s, sph, gm_translate((i as float - 2.5) * 1.1, 0.0, (j as float - 1.5) * 1.1), mt);
+        } }
+        gfx_directional_light(s, -0.5, -1.0, -0.4, 1.0, 0.97, 0.9, 1.0); gfx_point_light(s, -2.0, 2.5, 2.0, 0.8, 0.8, 1.0, 1.0, 4.0);
+    } else {
+        let ground = gfx_add_mesh(s, gfx_plane(24.0, 24.0, 8)); let sph = gfx_add_mesh(s, gfx_sphere(1.0, 48, 24)); let tor = gfx_add_mesh(s, gfx_torus(1.0, 0.35, 48, 24)); let cube = gfx_add_mesh(s, gfx_cube(1.6));
+        let gm = gfx_material(s, 0.85, 0.85, 0.85, 0.05, 8.0, 0.0); gfx_mat_checker(s, gm, 0.18, 0.2, 0.25, 12.0);
+        let red = gfx_material(s, 0.85, 0.1, 0.08, 0.8, 60.0, 0.0); let green = gfx_material(s, 0.1, 0.7, 0.2, 0.2, 12.0, 0.0); let gold = gfx_material(s, 0.95, 0.7, 0.2, 0.9, 90.0, 0.0); let blue = gfx_material(s, 0.15, 0.3, 0.9, 0.5, 30.0, 0.0);
+        gfx_add_instance(s, ground, gm_translate(0.0, -1.0, 0.0), gm);
+        gfx_add_instance(s, sph, gm_translate(-2.6, 0.0, 0.0), red);
+        gfx_add_instance(s, tor, gm_mul(gm_translate(0.0, 0.0, 0.0), gm_rotate(1.0, 0.0, 0.0, 1.0)), gold);
+        gfx_add_instance(s, cube, gm_mul(gm_translate(2.7, -0.2, 0.0), gm_rotate(0.0, 1.0, 0.0, 0.6)), blue);
+        gfx_add_instance(s, sph, gm_mul(gm_translate(0.4, -0.55, 2.4), gm_scale(0.45, 0.45, 0.45)), green);
+        gfx_directional_light(s, -0.6, -1.0, -0.5, 1.0, 0.96, 0.88, 0.9); gfx_point_light(s, 3.0, 3.0, 3.5, 0.6, 0.7, 1.0, 1.2, 5.0); s->shadows = 1;
+    }
+    return s;
+}
+/// the demo camera of a scene, `t` radians around the scene (animations)
+fn gfx_demo_camera(name: *u8, t: float) -> *GfxCam {
+    if (strcmp(name, "cornell") == 0) { return gfx_camera(0.0, 0.0, 7.2, 0.0, 0.0, 0.0, 40.0); }
+    if (strcmp(name, "spheres") == 0) { return gfx_camera(sin(t) * 1.5, 3.2, 6.5 + cos(t) * 0.5, 0.0, -0.1, 0.0, 42.0); }
+    let c = gfx_camera(sin(t) * 7.5, 3.0, cos(t) * 7.5, 0.0, 0.0, 0.0, 45.0);
+    return c;
+}

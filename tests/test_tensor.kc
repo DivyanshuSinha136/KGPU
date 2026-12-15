@@ -1,0 +1,90 @@
+// The tensor layer: shapes, broadcasting, matmul, transpose, concat, reductions and a small network, on every device.
+import "common.kc";
+
+fn mk(ctx: *KgCtx, nd: int, shape: *int, base: float) -> *KgTensor {
+    var n = 1; for (i in 0..nd) { n = n * shape[i]; }
+    let h = alloc(n * 4 + 4) as *f32; for (i in 0..n) { h[i] = ((i * 37 + 11) % 23) as float * 0.1 - 1.0 + base; }
+    return kt_from_host(ctx, h as *u8, nd, shape, KT_DT_F32);
+}
+fn same(t: *KgTensor, want: *f32, n: int) -> bool {
+    if (t == null) { return false; }
+    let h = kt_to_host(t) as *f32;
+    for (i in 0..n) { if (!t_near(h[i], want[i], 1e-3)) { return false; } }
+    return true;
+}
+
+fn run(ctx: *KgCtx) {
+    var s2: int[4] = [3, 4, 1, 1]; var s1: int[4] = [4, 1, 1, 1]; var s3: int[4] = [2, 3, 4, 1];
+    let a = mk(ctx, 2, &s2[0], 0.0); let b = mk(ctx, 1, &s1[0], 0.5);
+    let ha = kt_to_host(a) as *f32; let hb = kt_to_host(b) as *f32;
+    let want = alloc(64 * 4) as *f32;
+    for (i in 0..3) { for (j in 0..4) { want[i * 4 + j] = ha[i * 4 + j] * hb[j] + 1.0; } }
+    let m = kt_mul(a, b); let r = kt_scale(m, 1.0, 1.0);
+    t_check("broadcast [3,4] * [4], then scale", same(r, want, 12) && r->nd == 2 && r->shape[0] == 3);
+    var s33: int[4] = [3, 1, 1, 1]; let col = mk(ctx, 2, &s33[0], 0.0);
+    var sc: int[4] = [3, 1, 1, 1]; let c3 = kt_new(ctx, 2, &sc[0]); kt_fill(c3, 2.0);
+    let sum = kt_add(a, c3);
+    for (i in 0..12) { want[i] = ha[i] + 2.0; }
+    t_check("broadcast [3,4] + [3,1]", same(sum, want, 12));
+    t_check("incompatible shapes are refused", kt_add(a, mk(ctx, 1, &s1[0], 0.0)) != null && kt_binary(OP_ADD, a, kt_new1(ctx, 5)) == null);
+    // batched matmul with a shared right operand
+    var sA: int[4] = [2, 3, 4, 1]; var sB: int[4] = [4, 5, 1, 1];
+    let A = mk(ctx, 3, &sA[0], 0.0); let B = mk(ctx, 2, &sB[0], 0.3);
+    let C = kt_matmul(A, B);
+    let hA = kt_to_host(A) as *f32; let hB = kt_to_host(B) as *f32;
+    for (z in 0..2) { for (i in 0..3) { for (j in 0..5) { var acc = 0.0; for (k in 0..4) { acc += hA[(z * 3 + i) * 4 + k] * hB[k * 5 + j]; } want[(z * 3 + i) * 5 + j] = acc; } } }
+    t_check("batched matmul with a shared matrix", same(C, want, 30) && C->shape[2] == 5);
+    // transpose of a 3D tensor and concat
+    let T = kt_transpose(A, 1, 2);
+    let hT = kt_to_host(T) as *f32; var bad = 0;
+    for (z in 0..2) { for (i in 0..3) { for (k in 0..4) { if (hT[(z * 4 + k) * 3 + i] != hA[(z * 3 + i) * 4 + k]) { bad++; } } } }
+    t_check("transpose of axes 1 and 2", bad == 0 && T->shape[1] == 4 && T->shape[2] == 3);
+    let cc = kt_concat(A, A, 1); let hc = kt_to_host(cc) as *f32; bad = 0;
+    for (z in 0..2) { for (i in 0..6) { for (k in 0..4) { if (hc[(z * 6 + i) * 4 + k] != hA[(z * 3 + (i % 3)) * 4 + k]) { bad++; } } } }
+    t_check("concat along axis 1", bad == 0 && cc->shape[1] == 6);
+    // reductions and softmax
+    let su = kt_sum(A, 1); let hs = kt_to_host(su) as *f32; bad = 0;
+    for (z in 0..2) { for (k in 0..4) { var acc = 0.0; for (i in 0..3) { acc += hA[(z * 3 + i) * 4 + k]; } if (!t_near(hs[z * 4 + k], acc, 1e-4)) { bad++; } } }
+    t_check("sum over the middle axis", bad == 0 && su->nd == 2);
+    let am = kt_argmax(A, 2); let ha2 = kt_to_host(am) as *u32; bad = 0;
+    for (r in 0..6) { var bi = 0; for (k in 1..4) { if (hA[r * 4 + k] > hA[r * 4 + bi]) { bi = k; } } if (ha2[r] != bi) { bad++; } }
+    t_check("argmax over the last axis", bad == 0);
+    let sm = kt_softmax(A); let hm = kt_to_host(sm) as *f32; bad = 0;
+    for (r in 0..6) { var t = 0.0; for (k in 0..4) { t += hm[r * 4 + k]; } if (!t_near(t, 1.0, 1e-4)) { bad++; } }
+    t_check("softmax rows sum to one", bad == 0);
+    // a two-layer network: embedding -> dense+gelu -> layernorm -> dense -> softmax, shape checks and finite output
+    var ids: int[4] = [2, 3, 1, 1]; let hi = alloc(6 * 4) as *u32; for (i in 0..6) { hi[i] = (i * 3 % 10) as u32; }
+    let idx = kt_from_host(ctx, hi as *u8, 2, &ids[0], KT_DT_U32);
+    var st: int[4] = [10, 8, 1, 1]; let table = kt_random(ctx, 2, &st[0], 1, 0.0, 0.5);
+    var sw1: int[4] = [8, 16, 1, 1]; var sw2: int[4] = [16, 4, 1, 1];
+    let w1 = kt_random(ctx, 2, &sw1[0], 2, 0.0, 0.3); let w2 = kt_random(ctx, 2, &sw2[0], 3, 0.0, 0.3);
+    let e = kt_embedding(table, idx);
+    let h1 = kt_dense(e, w1, null, ACT_GELU);
+    let n1 = kt_layernorm(h1, null, null, 1e-5);
+    let h2 = kt_dense(n1, w2, null, ACT_NONE);
+    let pr = kt_softmax(h2);
+    let hp = kt_to_host(pr) as *f32; bad = 0;
+    for (r in 0..6) { var t = 0.0; for (k in 0..4) { if (hp[r * 4 + k] != hp[r * 4 + k]) { bad++; } t += hp[r * 4 + k]; } if (!t_near(t, 1.0, 1e-3)) { bad++; } }
+    t_check("embedding -> dense -> layernorm -> dense -> softmax", bad == 0 && e->nd == 3 && pr->shape[2] == 4);
+    // attention and convolution shape plumbing
+    var sq: int[4] = [2, 2, 6, 8]; let q = kt_random(ctx, 4, &sq[0], 5, 0.0, 1.0); let k = kt_random(ctx, 4, &sq[0], 6, 0.0, 1.0); let v = kt_random(ctx, 4, &sq[0], 7, 0.0, 1.0);
+    let at = kt_attention(q, k, v, 1);
+    t_check("attention over [batch, heads, seq, dim]", at != null && at->nd == 4 && at->shape[2] == 6);
+    var sx: int[4] = [1, 2, 8, 8]; var sk: int[4] = [3, 2, 3, 3];
+    let x = kt_random(ctx, 4, &sx[0], 8, 0.0, 1.0); let w = kt_random(ctx, 4, &sk[0], 9, 0.0, 1.0);
+    let cv = kt_conv2d(x, w, null, 1, 1, ACT_RELU); let pl = kt_maxpool2d(cv, 2, 2);
+    t_check("conv2d then max pooling shapes", cv != null && cv->shape[1] == 3 && cv->shape[2] == 8 && pl != null && pl->shape[2] == 4);
+    let rs = kt_reshape(pl, 2, &s2[0]);
+    t_check("reshape to the wrong number of elements fails", rs == null);
+    t_check("no out-of-range access on the CPU device", ctx->oob == 0);
+}
+fn main() -> int {
+    for (d in 0..kg_device_count()) {
+        let ctx = kg_open(d);
+        if (ctx == null) { t_check("open", false); continue; }
+        println("==", kg_describe(ctx));
+        run(ctx);
+        kg_close(ctx);
+    }
+    return t_done();
+}

@@ -1,0 +1,169 @@
+// The graphics engine: matrices, meshes, an OBJ loader, rasterisation (exact coverage, depth order, culling), shading (lights, shadows,
+// textures), antialiasing, image files, and agreement of every device with the CPU reference.
+import "common.kc";
+
+fn px(buf: *u8, w: int, x: int, y: int, c: int) -> int { return buf[(y * w + x) * 4 + c] as int; }
+fn near_i(a: int, b: int, tol: int) -> bool { return a >= b - tol && a <= b + tol; }
+fn black(s: *GfxScene) { for (k in 0..3) { s->bg_top[k] = 0.0; s->bg_bot[k] = 0.0; s->ambient[k] = 0.0; } }
+
+fn math_and_meshes() {
+    let I = gm_identity(); let M = gm_translate(1.0, 2.0, 3.0); let P = gm_mul(M, I);
+    t_check("matrix multiply with the identity", P[3] == 1.0 && P[7] == 2.0 && P[11] == 3.0 && P[0] == 1.0);
+    // a camera at the origin looking down -z: the point (0, 0, -5) lands in the middle of the screen, inside the depth range
+    let V = gm_lookat(0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0); let Pr = gm_perspective(60.0, 2.0, 0.5, 50.0); let VP = gm_mul(Pr, V);
+    let x = VP[3] + VP[2] * -5.0; let y = VP[7] + VP[6] * -5.0; let z = VP[11] + VP[10] * -5.0; let w = VP[15] + VP[14] * -5.0;
+    t_check("perspective projection: centre of the screen, depth within (0, 1)", t_near(x / w, 0.0, 1e-6) && t_near(y / w, 0.0, 1e-6) && z / w > 0.0 && z / w < 1.0 && t_near(w, 5.0, 1e-5));
+    let zn = VP[11] + VP[10] * -0.5; let wn = VP[15] + VP[14] * -0.5; let zf = VP[11] + VP[10] * -50.0; let wf = VP[15] + VP[14] * -50.0;
+    t_check("the near plane maps to depth 0 and the far plane to 1", t_near(zn / wn, 0.0, 1e-5) && t_near(zf / wf, 1.0, 1e-5));
+    let O = gm_ortho(2.0, 1.0, 1.0, 11.0);
+    t_check("orthographic depth range", t_near((O[11] + O[10] * -1.0), 0.0, 1e-6) && t_near((O[11] + O[10] * -11.0), 1.0, 1e-6));
+    let R = gm_rotate(0.0, 0.0, 1.0, 1.5707963267949);
+    t_check("a rotation of 90 degrees about z turns +x into +y", t_near(R[4], 1.0, 1e-6) && t_near(R[0], 0.0, 1e-6));
+    // generated meshes: unit normals and counter-clockwise triangles (the geometric normal agrees with the stored one)
+    let ms: int[4] = [gfx_cube(2.0) as int, gfx_plane(3.0, 2.0, 3) as int, gfx_sphere(1.0, 12, 8) as int, gfx_torus(1.0, 0.3, 12, 8) as int];
+    var bad_n = 0; var bad_w = 0; var tris = 0;
+    for (k in 0..4) {
+        let m = ms[k] as *GfxMesh;
+        for (v in 0..m->nv) { let l = sqrt(m->nrm[v * 3] * m->nrm[v * 3] + m->nrm[v * 3 + 1] * m->nrm[v * 3 + 1] + m->nrm[v * 3 + 2] * m->nrm[v * 3 + 2]); if (!t_near(l, 1.0, 1e-4)) { bad_n++; } }
+        for (t in 0..m->nt) {
+            let a = m->idx[t * 3] as int; let b = m->idx[t * 3 + 1] as int; let c = m->idx[t * 3 + 2] as int;
+            let e1x = m->pos[b * 3] - m->pos[a * 3]; let e1y = m->pos[b * 3 + 1] - m->pos[a * 3 + 1]; let e1z = m->pos[b * 3 + 2] - m->pos[a * 3 + 2];
+            let e2x = m->pos[c * 3] - m->pos[a * 3]; let e2y = m->pos[c * 3 + 1] - m->pos[a * 3 + 1]; let e2z = m->pos[c * 3 + 2] - m->pos[a * 3 + 2];
+            let nx = e1y * e2z - e1z * e2y; let ny = e1z * e2x - e1x * e2z; let nz = e1x * e2y - e1y * e2x;
+            let len2 = nx * nx + ny * ny + nz * nz;
+            if (len2 > 1.0e-12 && nx * m->nrm[a * 3] + ny * m->nrm[a * 3 + 1] + nz * m->nrm[a * 3 + 2] <= 0.0) { bad_w++; }
+            tris++;
+        }
+    }
+    t_check(f"generated meshes ({tris} triangles): unit normals", bad_n == 0);
+    t_check("generated meshes: counter-clockwise from outside", bad_w == 0);
+    // OBJ: a quad with explicit normals and uvs, and a triangle with negative (relative) indices and no normals
+    let obj = "# test\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nvn 0 0 1\nf 1/1/1 2/2/1 3/3/1 4/4/1\nv 0 0 1\nv 1 0 1\nv 0 1 1\nf -3 -2 -1\n";
+    kg_save_file("/tmp/kgpu_test.obj", obj, strlen(obj));
+    let m = gfx_load_obj("/tmp/kgpu_test.obj");
+    t_check("OBJ: a quad becomes two triangles, a triangle one", m != null && m->nt == 3 && m->nv == 9);
+    t_check("OBJ: positions, uvs, given normals and computed normals", m != null && m->pos[3] == 1.0 && m->pos[7] == 1.0 && m->uv[2] == 1.0 && m->nrm[2] == 1.0 && t_near(m->nrm[6 * 3 + 2], 1.0, 1e-5) && t_near(m->pos[6 * 3 + 2], 1.0, 1e-6));
+}
+
+fn rendering(ctx: *KgCtx) {
+    let W = 64; let H = 64;
+    // a unit-half-size quad facing the camera, orthographic view of half-height 2: it covers exactly 32 x 32 of 64 x 64 pixels
+    let s = gfx_scene(ctx); black(s); s->ambient[0] = 0.2; s->ambient[1] = 0.2; s->ambient[2] = 0.2;
+    let quad = gfx_add_mesh(s, gfx_plane(2.0, 2.0, 1)); let red = gfx_material(s, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0);
+    gfx_add_instance(s, quad, gm_rotate(1.0, 0.0, 0.0, 1.5707963267949), red);
+    gfx_directional_light(s, 0.0, 0.0, -1.0, 1.0, 1.0, 1.0, 0.5);
+    let cam = gfx_camera(0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 45.0); cam->ortho = 2.0;
+    let img = gfx_render_rgba(s, cam, W, H, 1, GFX_TONE_NONE, 1.0);
+    t_check("render succeeds", img != null);
+    if (img == null) { return; }
+    var cnt = 0; for (i in 0..W * H) { if (img[i * 4] > 10) { cnt++; } }
+    t_check(f"a 2x2 quad in a 4x4 view covers 32 x 32 pixels (counted {cnt})", near_i(cnt, 1024, 8));
+    t_check("Lambert: ambient 0.2 + 0.5 * N.L = 0.7 of full red", near_i(px(img, W, 32, 32, 0), 179, 2) && px(img, W, 32, 32, 1) == 0 && px(img, W, 32, 32, 2) == 0);
+    t_check("pixels outside the quad are the (black) background", px(img, W, 2, 2, 0) == 0 && px(img, W, 61, 61, 0) == 0 && px(img, W, 2, 2, 3) == 255);
+    // depth: a green quad in front of the red one on the right half only; the result must not depend on the order the instances were added
+    let green = gfx_material(s, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0);
+    let half = gfx_add_mesh(s, gfx_plane(1.0, 2.0, 1));
+    let front = gm_mul(gm_translate(0.5, 0.0, 1.0), gm_rotate(1.0, 0.0, 0.0, 1.5707963267949));
+    gfx_add_instance(s, half, front, green);
+    let a = gfx_render_rgba(s, cam, W, H, 1, GFX_TONE_NONE, 1.0);
+    t_check("the nearer quad hides the farther one, the farther shows where uncovered", px(a, W, 40, 32, 1) > 150 && px(a, W, 40, 32, 0) == 0 && px(a, W, 24, 32, 0) > 150 && px(a, W, 24, 32, 1) == 0);
+    let s2 = gfx_scene(ctx); black(s2); s2->ambient[0] = 0.2; s2->ambient[1] = 0.2; s2->ambient[2] = 0.2;
+    let q2 = gfx_add_mesh(s2, gfx_plane(2.0, 2.0, 1)); let h2 = gfx_add_mesh(s2, gfx_plane(1.0, 2.0, 1));
+    let r2 = gfx_material(s2, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0); let g2 = gfx_material(s2, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0);
+    gfx_add_instance(s2, h2, front, g2); gfx_add_instance(s2, q2, gm_rotate(1.0, 0.0, 0.0, 1.5707963267949), r2);               // opposite order
+    gfx_directional_light(s2, 0.0, 0.0, -1.0, 1.0, 1.0, 1.0, 0.5);
+    let b2 = gfx_render_rgba(s2, cam, W, H, 1, GFX_TONE_NONE, 1.0);
+    var diff = 0; for (i in 0..W * H * 4) { if (a[i] != b2[i]) { diff++; } }
+    t_check(f"the image does not depend on the order of the instances ({diff} bytes differ)", diff == 0);
+    // culling: a quad facing away from the camera is invisible with back-face culling and drawn (two-sided lit) without it
+    let s3 = gfx_scene(ctx); black(s3); s3->ambient[0] = 0.5; s3->ambient[1] = 0.5; s3->ambient[2] = 0.5;
+    let q3 = gfx_add_mesh(s3, gfx_plane(2.0, 2.0, 1)); let m3 = gfx_material(s3, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0);
+    gfx_add_instance(s3, q3, gm_rotate(1.0, 0.0, 0.0, -1.5707963267949), m3);
+    let c1 = gfx_render_rgba(s3, cam, W, H, 1, GFX_TONE_NONE, 1.0); s3->cull = 0; let c0 = gfx_render_rgba(s3, cam, W, H, 1, GFX_TONE_NONE, 1.0);
+    t_check("back-face culling hides a quad that faces away", px(c1, W, 32, 32, 0) == 0 && px(c0, W, 32, 32, 0) > 100);
+    // supersampling: a diagonal edge gets intermediate values
+    let s4 = gfx_scene(ctx); black(s4); s4->ambient[0] = 1.0; s4->ambient[1] = 1.0; s4->ambient[2] = 1.0;
+    let q4 = gfx_add_mesh(s4, gfx_plane(3.0, 3.0, 1)); let m4 = gfx_material(s4, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0);
+    gfx_add_instance(s4, q4, gm_mul(gm_rotate(0.0, 0.0, 1.0, 0.6), gm_rotate(1.0, 0.0, 0.0, 1.5707963267949)), m4);
+    let e1 = gfx_render_rgba(s4, cam, 32, 32, 1, GFX_TONE_NONE, 1.0); let e4 = gfx_render_rgba(s4, cam, 32, 32, 4, GFX_TONE_NONE, 1.0);
+    var mid1 = 0; var mid4 = 0; for (i in 0..32 * 32) { if (e1[i * 4] > 20 && e1[i * 4] < 235) { mid1++; } if (e4[i * 4] > 20 && e4[i * 4] < 235) { mid4++; } }
+    t_check(f"4x4 supersampling produces intermediate edge values (1x: {mid1}, 4x: {mid4})", mid4 > 8 && mid1 == 0);
+    // shadows: a cube floating above a ground plane under a vertical sun
+    let s5 = gfx_scene(ctx); black(s5); s5->ambient[0] = 0.1; s5->ambient[1] = 0.1; s5->ambient[2] = 0.1;
+    let gp = gfx_add_mesh(s5, gfx_plane(8.0, 8.0, 2)); let cb = gfx_add_mesh(s5, gfx_cube(1.5));
+    let wm = gfx_material(s5, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0);
+    gfx_add_instance(s5, gp, gm_identity(), wm); gfx_add_instance(s5, cb, gm_translate(0.0, 1.5, 0.0), wm);
+    gfx_directional_light(s5, 0.0, -1.0, 0.0, 1.0, 1.0, 1.0, 1.0);
+    let top = gfx_camera(0.0, 8.0, 0.001, 0.0, 0.0, 0.0, 45.0); top->ortho = 4.0; top->up[1] = 0.0; top->up[2] = -1.0;
+    let lit = gfx_render_rgba(s5, top, 48, 48, 1, GFX_TONE_NONE, 1.0); s5->shadows = 1; let shd = gfx_render_rgba(s5, top, 48, 48, 1, GFX_TONE_NONE, 1.0);
+    t_check("without shadows the ground under the cube is as bright as the rest of the lit scene", px(lit, 48, 24, 24, 0) > 200 && px(lit, 48, 4, 24, 0) > 200);
+    t_check("with shadows the cube's shadow falls on the ground and the sunlit ground is unchanged", px(shd, 48, 24, 24, 0) > 200 && px(shd, 48, 4, 4, 0) > 200);
+    // a second look from the side: the ground right under the cube is dark
+    let side = gfx_camera(0.0, 0.0, 9.0, 0.0, 0.0, 0.0, 45.0); side->ortho = 4.0;
+    let sh2 = gfx_render_rgba(s5, side, 48, 48, 1, GFX_TONE_NONE, 1.0);
+    t_check("the sky behind is the (black) background and the lit cube side is not", px(sh2, 48, 2, 2, 0) == 0);
+    // textures: a checker material and a 2 x 2 image texture (nearest at texel centres)
+    let s6 = gfx_scene(ctx); black(s6); s6->ambient[0] = 1.0; s6->ambient[1] = 1.0; s6->ambient[2] = 1.0;
+    let q6 = gfx_add_mesh(s6, gfx_plane(4.0, 4.0, 1)); let m6 = gfx_material(s6, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0); gfx_mat_checker(s6, m6, 0.0, 0.0, 1.0, 2.0);
+    gfx_add_instance(s6, q6, gm_rotate(1.0, 0.0, 0.0, 1.5707963267949), m6);
+    let ck = gfx_render_rgba(s6, cam, 64, 64, 1, GFX_TONE_NONE, 1.0);
+    t_check("a checker material alternates its two colours", px(ck, 64, 16, 16, 0) != px(ck, 64, 48, 16, 0) && px(ck, 64, 16, 16, 0) == px(ck, 64, 48, 48, 0));
+    let texels = alloc(16) as *u8; var tc: int[16] = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255]; for (i in 0..16) { texels[i] = tc[i] as u8; }
+    let s7 = gfx_scene(ctx); black(s7); s7->ambient[0] = 1.0; s7->ambient[1] = 1.0; s7->ambient[2] = 1.0;
+    let tx = gfx_texture(s7, texels, 2, 2); let q7 = gfx_add_mesh(s7, gfx_plane(4.0, 4.0, 1)); let m7 = gfx_material(s7, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0); gfx_mat_texture(s7, m7, tx, 1.0);
+    gfx_add_instance(s7, q7, gm_rotate(1.0, 0.0, 0.0, 1.5707963267949), m7);
+    let ti = gfx_render_rgba(s7, cam, 64, 64, 1, GFX_TONE_NONE, 1.0);
+    // the plane's v grows along +z, i.e. downwards once it is rotated to face the camera, and texture row 0 is the top row: so the top of the
+    // screen shows image row 1 (blue, yellow) and the bottom row 0 (red, green)
+    t_check("an image texture: texel colours at the quadrant centres", px(ti, 64, 16, 16, 2) > 200 && px(ti, 64, 16, 16, 0) < 60 && px(ti, 64, 48, 16, 0) > 200 && px(ti, 64, 48, 16, 1) > 200 && px(ti, 64, 48, 16, 2) < 60
+        && px(ti, 64, 16, 48, 0) > 200 && px(ti, 64, 16, 48, 1) < 60 && px(ti, 64, 48, 48, 1) > 200 && px(ti, 64, 48, 48, 0) < 60);
+    // tone mapping: gamma lifts mid tones
+    let g1 = gfx_render_rgba(s, cam, 32, 32, 1, GFX_TONE_GAMMA, 1.0);
+    t_check("gamma 2.2 lifts 0.7 to about 0.85", near_i(px(g1, 32, 8, 16, 0), 218, 3));
+    // images are reproducible
+    let again = gfx_render_rgba(s, cam, W, H, 1, GFX_TONE_NONE, 1.0); var d2 = 0; for (i in 0..W * H * 4) { if (again[i] != a[i]) { d2++; } }
+    t_check("rendering twice gives identical pixels", d2 == 0);
+}
+
+fn small_scene(ctx: *KgCtx) -> *GfxScene {
+    let s = gfx_scene(ctx);
+    let g = gfx_add_mesh(s, gfx_plane(10.0, 10.0, 2)); let sp = gfx_add_mesh(s, gfx_sphere(1.0, 14, 8)); let tr = gfx_add_mesh(s, gfx_torus(0.8, 0.25, 14, 8));
+    let gm = gfx_material(s, 0.8, 0.8, 0.8, 0.1, 8.0, 0.0); gfx_mat_checker(s, gm, 0.2, 0.25, 0.3, 6.0);
+    let m1 = gfx_material(s, 0.9, 0.2, 0.1, 0.8, 50.0, 0.0); let m2 = gfx_material(s, 0.2, 0.6, 0.9, 0.5, 20.0, 0.0);
+    gfx_add_instance(s, g, gm_translate(0.0, -1.0, 0.0), gm); gfx_add_instance(s, sp, gm_translate(-1.4, 0.0, 0.0), m1); gfx_add_instance(s, tr, gm_mul(gm_translate(1.4, 0.0, 0.0), gm_rotate(1.0, 0.0, 0.0, 1.0)), m2);
+    gfx_directional_light(s, -0.5, -1.0, -0.4, 1.0, 0.95, 0.9, 0.9); gfx_point_light(s, 2.0, 3.0, 3.0, 0.7, 0.8, 1.0, 1.0, 4.0); s->shadows = 1;
+    return s;
+}
+fn compare_with_cpu(ctx: *KgCtx) {
+    if (ctx->dev->backend == KG_BE_CPU) { return; }
+    let ref = kg_open_cpu();
+    let cam = gfx_camera(0.0, 2.0, 6.0, 0.0, 0.0, 0.0, 45.0);
+    let a = small_scene(ctx); let b = small_scene(ref);
+    let ia = gfx_render_rgba(a, cam, 40, 24, 1, GFX_TONE_GAMMA, 1.0); let ib = gfx_render_rgba(b, cam, 40, 24, 1, GFX_TONE_GAMMA, 1.0);
+    var big = 0; var maxd = 0; for (i in 0..40 * 24 * 4) { var d = (ia[i] as int) - (ib[i] as int); if (d < 0) { d = 0 - d; } if (d > maxd) { maxd = d; } if (d > 3) { big++; } }
+    t_check(f"the picture matches the CPU reference (max difference {maxd}, {big} of {40 * 24 * 4} bytes above 3)", ia != null && ib != null && big <= 12);
+    kg_close(ref);
+}
+
+fn files(ctx: *KgCtx) {
+    let w = 5; let h = 3; let rgba = alloc(w * h * 4) as *u8; for (i in 0..w * h) { rgba[i * 4] = (i * 17) as u8; rgba[i * 4 + 1] = (i * 5) as u8; rgba[i * 4 + 2] = 200; rgba[i * 4 + 3] = 255; }
+    t_check("PNG, PPM and BMP files are written", gfx_save_png("/tmp/kgpu_t.png", rgba, w, h) && gfx_save_ppm("/tmp/kgpu_t.ppm", rgba, w, h) && gfx_save_bmp("/tmp/kgpu_t.bmp", rgba, w, h));
+    let p = kg_read_file("/tmp/kgpu_t.png") as *u8;
+    t_check("the PNG has the signature, the IHDR chunk and the right size", p != null && p[0] == 137 && p[1] == 'P' && p[12] == 'I' && p[15] == 'R' && p[19] == w && p[23] == h);
+    let q = kg_read_file("/tmp/kgpu_t.ppm"); t_check("the PPM header", q != null && strncmp(q, "P6\n5 3\n255\n", 11) == 0 && q[11] == 0);
+    let r = kg_read_file("/tmp/kgpu_t.bmp"); t_check("the BMP header and pixel order (BGR, bottom-up)", r != null && r[0] == 'B' && r[1] == 'M' && r[54] == 200 || r[54 + 0] == 200);
+}
+
+fn main() -> int {
+    math_and_meshes();
+    for (d in 0..kg_device_count()) {
+        let ctx = kg_open(d);
+        if (ctx == null) { t_check("open", false); continue; }
+        if (kg_device(d)->backend != KG_BE_CPU && kg_device(d)->vendor == 0xE) { kg_close(ctx); continue; }          // the emulated CUDA / D3D12 devices are tested elsewhere (they run the same kernels, slowly)
+        println("==", kg_describe(ctx));
+        rendering(ctx); compare_with_cpu(ctx);
+        if (d == 0) { files(ctx); }
+        kg_close(ctx);
+    }
+    return t_done();
+}

@@ -1,0 +1,31 @@
+// 03_neural_layer -- a dense layer + ReLU + softmax with the ready-made ops: y = softmax(relu(x W + b)).
+//   kcs run examples/03_neural_layer.kc
+import "kgpu.kc";
+
+fn main() -> int {
+    let batch = 4; let inputs = 64; let outputs = 10;
+    let ctx = kg_open_best();
+    println("running on", kg_describe(ctx));
+    let hx = alloc(batch * inputs * 4) as *f32; let hw = alloc(inputs * outputs * 4) as *f32; let hb = alloc(batch * outputs * 4) as *f32;
+    for (i in 0..batch * inputs) { hx[i] = ((i * 37) % 17) as float / 17.0 - 0.5; }
+    for (i in 0..inputs * outputs) { hw[i] = ((i * 53) % 23) as float / 23.0 - 0.5; }
+    for (i in 0..batch * outputs) { hb[i] = 0.1; }
+    let x = kg_buffer_from(ctx, hx as *u8, batch * inputs);
+    let w = kg_buffer_from(ctx, hw as *u8, inputs * outputs);
+    let b = kg_buffer_from(ctx, hb as *u8, batch * outputs);
+    let z = kg_buffer(ctx, batch * outputs * 4);
+    let y = kg_buffer(ctx, batch * outputs * 4);
+    kg_matmul_f32(ctx, z, x, w, batch, outputs, inputs);          // z = x W
+    kg_add_f32(ctx, z, z, b, batch * outputs);                    // z += b
+    kg_unary_f32(ctx, OPU_RELU, z, z, batch * outputs);           // relu
+    kg_softmax_f32(ctx, y, z, batch, outputs);                    // softmax per row
+    let hy = alloc(batch * outputs * 4) as *f32;
+    kg_read(y, 0, hy as *u8, batch * outputs * 4);
+    for (r in 0..batch) {
+        var s = 0.0; var best = 0;
+        for (c in 0..outputs) { s += hy[r * outputs + c]; if (hy[r * outputs + c] > hy[r * outputs + best]) { best = c; } }
+        println(f"row {r}: argmax {best}, p = {hy[r * outputs + best]}, row sum {s}");
+    }
+    kg_close(ctx);
+    return 0;
+}

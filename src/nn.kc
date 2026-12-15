@@ -1,0 +1,432 @@
+// nn.kc -- building blocks for numerical and neural-network code on raw buffers: reductions along an axis, argmax, layer and RMS
+// normalisation, softmax / log-softmax (optionally causal), scaled dot-product attention, 2D convolution and pooling,
+// embedding lookup, and strided / broadcasting element-wise operations.
+// Author: Divyanshu Sinha (MIT License)
+import "algo.kc";
+
+const RED_SUM = 0;
+const RED_MIN = 1;
+const RED_MAX = 2;
+const RED_MEAN = 3;
+
+// ---- reduce along one axis of a [outer, r, inner] array into [outer, inner]
+fn nn_prog_reduce_rows(op: int) -> *KgProg {          // inner == 1: one work-group per row
+    let key = 0x4E525200 + op;
+    let c = kx_find(key);
+    if (c != null) { return c; }
+    let p = kb_new("kg_reduce_rows");
+    kb_local_size(p, 256, 1, 1);
+    let inp = kb_buf(p, KT_F32, 1); let out = kb_buf(p, KT_F32, 0); let r = kb_scalar(p, KT_U32);
+    let sh = kb_shared(p, KT_F32, 256);
+    let tid = kb_lid(p, 0);
+    let base = kx_mul(p, kb_group_linear(p), r);
+    let base_op = op == 3 ? 0 : op;
+    var ident = 0.0; if (base_op == 1) { ident = 3.4028234e38; } else if (base_op == 2) { ident = -3.4028234e38; }
+    let acc = kb_var(p, kx_f(p, ident));
+    let j = kb_var(p, tid);
+    kb_loop(p);
+    kb_break_if(p, kx_ge(p, kx_get(p, j), r));
+    let v = kx_ld(p, inp, kx_add(p, base, kx_get(p, j)));
+    let a0 = kx_get(p, acc);
+    kx_set(p, acc, base_op == 0 ? kx_add(p, a0, v) : (base_op == 1 ? kb_min(p, a0, v) : kb_max(p, a0, v)));
+    kx_inc(p, j, 256);
+    kb_endloop(p);
+    kb_sstore(p, sh, tid, kx_get(p, acc));
+    kb_barrier(p);
+    ops_tree(p, sh, tid, base_op);
+    kb_if(p, kb_eq(p, tid, kx_u(p, 0)));
+    var res = kb_sload(p, sh, kx_u(p, 0));
+    if (op == 3) { res = kx_div(p, res, kb_cast(p, KT_F32, r)); }
+    kb_store(p, out, kb_group_linear(p), res);
+    kb_endif(p);
+    return kx_put(key, p);
+}
+fn nn_prog_reduce_strided(op: int) -> *KgProg {       // general: one invocation per output
+    let key = 0x4E525300 + op;
+    let c = kx_find(key);
+    if (c != null) { return c; }
+    let p = kb_new("kg_reduce_axis");
+    let inp = kb_buf(p, KT_F32, 1); let out = kb_buf(p, KT_F32, 0);
+    let n = kb_scalar(p, KT_U32); let r = kb_scalar(p, KT_U32); let inner = kb_scalar(p, KT_U32);
+    let g = kb_gid_linear(p);
+    kb_return_if(p, kx_ge(p, g, n));
+    let o = kx_div(p, g, inner); let i = kx_rem(p, g, inner);
+    let base_op = op == 3 ? 0 : op;
+    var ident = 0.0; if (base_op == 1) { ident = 3.4028234e38; } else if (base_op == 2) { ident = -3.4028234e38; }
+    let acc = kb_var(p, kx_f(p, ident));
+    let k = kb_for_begin(p, kx_u(p, 0), r);
+    let v = kx_ld(p, inp, kx_add(p, kx_mul(p, kx_add(p, kx_mul(p, o, r), kx_get(p, k)), inner), i));
+    let a0 = kx_get(p, acc);
+    kx_set(p, acc, base_op == 0 ? kx_add(p, a0, v) : (base_op == 1 ? kb_min(p, a0, v) : kb_max(p, a0, v)));
+    kb_for_end(p, k, kx_u(p, 1));
+    var res = kx_get(p, acc);
+    if (op == 3) { res = kx_div(p, res, kb_cast(p, KT_F32, r)); }
+    kb_store(p, out, g, res);
+    return kx_put(key, p);
+}
+/// out[o, i] = op over k of in[o, k, i]   (op: RED_SUM / RED_MIN / RED_MAX / RED_MEAN); a mean of nothing is 0 / 0
+fn kg_reduce_axis_f32(ctx: *KgCtx, out: *KgBuf, inp: *KgBuf, outer: int, r: int, inner: int, op: int) -> int {
+    if (op < 0 || op > 3) { kg_set_error("kgpu: unknown reduction"); return -1; }
+    if (ops_check(inp, outer * r * inner, "kgpu: input too small") != 0 || ops_check(out, outer * inner, "kgpu: output too small") != 0) { return -1; }
+    if (outer <= 0 || inner <= 0) { return 0; }
+    if (r <= 0) { return kg_fill_f32(ctx, out, outer * inner, op == 1 ? 3.4028234e38 : (op == 2 ? -3.4028234e38 : 0.0)); }
+    if (inner == 1 && r >= 64) {
+        let a = kg_args(); kg_arg_buf(a, inp); kg_arg_buf(a, out); kg_arg_u32(a, r);
+        return kx_run(ctx, nn_prog_reduce_rows(op), a, outer, 1, 1);
+    }
+    let a = kg_args(); kg_arg_buf(a, inp); kg_arg_buf(a, out); kg_arg_u32(a, outer * inner); kg_arg_u32(a, r); kg_arg_u32(a, inner);
+    return kx_run_1d(ctx, nn_prog_reduce_strided(op), a, outer * inner);
+}
+fn nn_prog_argaxis(is_min: int) -> *KgProg {
+    let key = 0x4E414100 + is_min;
+    let c = kx_find(key);
+    if (c != null) { return c; }
+    let p = kb_new("kg_argaxis");
+    let inp = kb_buf(p, KT_F32, 1); let out = kb_buf(p, KT_U32, 0);
+    let n = kb_scalar(p, KT_U32); let r = kb_scalar(p, KT_U32); let inner = kb_scalar(p, KT_U32);
+    let g = kb_gid_linear(p);
+    kb_return_if(p, kx_ge(p, g, n));
+    let o = kx_div(p, g, inner); let i = kx_rem(p, g, inner);
+    let best = kb_var(p, kx_f(p, 0.0)); let bi = kb_var(p, kx_u(p, 0));
+    kx_set(p, best, kx_ld(p, inp, kx_add(p, kx_mul(p, kx_mul(p, o, r), inner), i)));
+    let k = kb_for_begin(p, kx_u(p, 1), r);
+    let v = kx_ld(p, inp, kx_add(p, kx_mul(p, kx_add(p, kx_mul(p, o, r), kx_get(p, k)), inner), i));
+    kb_if(p, is_min != 0 ? kb_lt(p, v, kx_get(p, best)) : kb_gt(p, v, kx_get(p, best)));
+    kx_set(p, best, v); kx_set(p, bi, kx_get(p, k));
+    kb_endif(p);
+    kb_for_end(p, k, kx_u(p, 1));
+    kb_store(p, out, g, kx_get(p, bi));
+    return kx_put(key, p);
+}
+/// out[o, i] (u32) = index of the first maximum (or minimum) of in[o, :, i]
+fn kg_argmax_axis_f32(ctx: *KgCtx, out: *KgBuf, inp: *KgBuf, outer: int, r: int, inner: int, is_min: int) -> int {
+    if (r <= 0) { kg_set_error("kgpu: argmax over an empty axis"); return -1; }
+    if (ops_check(inp, outer * r * inner, "kgpu: input too small") != 0 || ops_check(out, outer * inner, "kgpu: output too small") != 0) { return -1; }
+    if (outer <= 0 || inner <= 0) { return 0; }
+    let a = kg_args(); kg_arg_buf(a, inp); kg_arg_buf(a, out); kg_arg_u32(a, outer * inner); kg_arg_u32(a, r); kg_arg_u32(a, inner);
+    return kx_run_1d(ctx, nn_prog_argaxis(is_min), a, outer * inner);
+}
+
+// ---- layer norm / RMS norm over the last axis
+fn nn_prog_norm(rms: int, has_g: int, has_b: int) -> *KgProg {
+    let key = 0x4E4E4D00 + rms * 4 + has_g * 2 + has_b;
+    let c = kx_find(key);
+    if (c != null) { return c; }
+    let p = kb_new("kg_norm");
+    kb_local_size(p, 256, 1, 1);
+    let inp = kb_buf(p, KT_F32, 1); let out = kb_buf(p, KT_F32, 0); let gam = kb_buf(p, KT_F32, 1); let bet = kb_buf(p, KT_F32, 1);
+    let cols = kb_scalar(p, KT_U32); let eps = kb_scalar(p, KT_F32);
+    let sh = kb_shared(p, KT_F32, 256);
+    let tid = kb_lid(p, 0);
+    let base = kx_mul(p, kb_group_linear(p), cols);
+    let fc = kb_cast(p, KT_F32, cols);
+    let mean = kb_var(p, kx_f(p, 0.0));
+    let j = kb_var(p, tid);
+    if (rms == 0) {
+        let s = kb_var(p, kx_f(p, 0.0));
+        kb_loop(p); kb_break_if(p, kx_ge(p, kx_get(p, j), cols));
+        kx_set(p, s, kx_add(p, kx_get(p, s), kx_ld(p, inp, kx_add(p, base, kx_get(p, j))))); kx_inc(p, j, 256);
+        kb_endloop(p);
+        kb_sstore(p, sh, tid, kx_get(p, s)); kb_barrier(p);
+        ops_tree(p, sh, tid, 0);
+        kx_set(p, mean, kx_div(p, kb_sload(p, sh, kx_u(p, 0)), fc));
+        kb_barrier(p);
+    }
+    let v = kb_var(p, kx_f(p, 0.0));
+    kx_set(p, j, tid);
+    kb_loop(p); kb_break_if(p, kx_ge(p, kx_get(p, j), cols));
+    let d = kx_sub(p, kx_ld(p, inp, kx_add(p, base, kx_get(p, j))), kx_get(p, mean));
+    kx_set(p, v, kb_fma(p, d, d, kx_get(p, v))); kx_inc(p, j, 256);
+    kb_endloop(p);
+    kb_sstore(p, sh, tid, kx_get(p, v)); kb_barrier(p);
+    ops_tree(p, sh, tid, 0);
+    let inv = kb_rsqrt(p, kx_add(p, kx_div(p, kb_sload(p, sh, kx_u(p, 0)), fc), eps));
+    kx_set(p, j, tid);
+    kb_loop(p); kb_break_if(p, kx_ge(p, kx_get(p, j), cols));
+    let jj = kx_get(p, j);
+    var y = kx_mul(p, kx_sub(p, kx_ld(p, inp, kx_add(p, base, jj)), kx_get(p, mean)), inv);
+    if (has_g != 0) { y = kx_mul(p, y, kx_ld(p, gam, jj)); }
+    if (has_b != 0) { y = kx_add(p, y, kx_ld(p, bet, jj)); }
+    kb_store(p, out, kx_add(p, base, jj), y);
+    kx_inc(p, j, 256);
+    kb_endloop(p);
+    return kx_put(key, p);
+}
+fn nn_norm(ctx: *KgCtx, rms: int, out: *KgBuf, inp: *KgBuf, gamma: *KgBuf, beta: *KgBuf, rows: int, cols: int, eps: float) -> int {
+    if (ops_check(out, rows * cols, "kgpu: output too small") != 0 || ops_check(inp, rows * cols, "kgpu: input too small") != 0) { return -1; }
+    if (gamma != null && ops_check(gamma, cols, "kgpu: gamma too small") != 0) { return -1; }
+    if (beta != null && ops_check(beta, cols, "kgpu: beta too small") != 0) { return -1; }
+    if (rows <= 0 || cols <= 0) { return 0; }
+    let a = kg_args(); kg_arg_buf(a, inp); kg_arg_buf(a, out); kg_arg_buf(a, gamma != null ? gamma : out); kg_arg_buf(a, beta != null ? beta : out);
+    kg_arg_u32(a, cols); kg_arg_f32(a, eps);
+    return kx_run(ctx, nn_prog_norm(rms, gamma != null ? 1 : 0, beta != null ? 1 : 0), a, rows, 1, 1);
+}
+/// y = (x - mean) / sqrt(var + eps) * gamma + beta over each row of [rows x cols]; gamma and beta may be null
+fn kg_layernorm_f32(ctx: *KgCtx, out: *KgBuf, inp: *KgBuf, gamma: *KgBuf, beta: *KgBuf, rows: int, cols: int, eps: float) -> int {
+    return nn_norm(ctx, 0, out, inp, gamma, beta, rows, cols, eps);
+}
+/// y = x / sqrt(mean(x^2) + eps) * gamma
+fn kg_rmsnorm_f32(ctx: *KgCtx, out: *KgBuf, inp: *KgBuf, gamma: *KgBuf, rows: int, cols: int, eps: float) -> int {
+    return nn_norm(ctx, 1, out, inp, gamma, null, rows, cols, eps);
+}
+
+// ---- softmax with a scale, an optional causal mask and an optional logarithm
+fn nn_prog_softmax(logp: int, causal: int) -> *KgProg {
+    let key = 0x4E534D00 + logp * 2 + causal;
+    let c = kx_find(key);
+    if (c != null) { return c; }
+    let p = kb_new("kg_softmax_ex");
+    kb_local_size(p, 256, 1, 1);
+    let inp = kb_buf(p, KT_F32, 1); let out = kb_buf(p, KT_F32, 0);
+    let cols = kb_scalar(p, KT_U32); let scale = kb_scalar(p, KT_F32); let seq = kb_scalar(p, KT_U32);
+    let sh = kb_shared(p, KT_F32, 256);
+    let tid = kb_lid(p, 0);
+    let row = kb_group_linear(p);
+    let base = kx_mul(p, row, cols);
+    var limit = cols;                                   // columns 0..limit-1 are visible
+    if (causal != 0) { limit = kb_min(p, cols, kx_add(p, kx_rem(p, row, seq), kx_u(p, 1))); }
+    let m = kb_var(p, kx_f(p, -3.4028234e38));
+    let j = kb_var(p, tid);
+    kb_loop(p); kb_break_if(p, kx_ge(p, kx_get(p, j), limit));
+    kx_set(p, m, kb_max(p, kx_get(p, m), kx_mul(p, kx_ld(p, inp, kx_add(p, base, kx_get(p, j))), scale)));
+    kx_inc(p, j, 256);
+    kb_endloop(p);
+    kb_sstore(p, sh, tid, kx_get(p, m)); kb_barrier(p);
+    ops_tree(p, sh, tid, 2);
+    let mx = kb_var(p, kb_sload(p, sh, kx_u(p, 0)));
+    kb_barrier(p);
+    let s = kb_var(p, kx_f(p, 0.0));
+    kx_set(p, j, tid);
+    kb_loop(p); kb_break_if(p, kx_ge(p, kx_get(p, j), limit));
+    kx_set(p, s, kx_add(p, kx_get(p, s), kb_exp(p, kx_sub(p, kx_mul(p, kx_ld(p, inp, kx_add(p, base, kx_get(p, j))), scale), kx_get(p, mx)))));
+    kx_inc(p, j, 256);
+    kb_endloop(p);
+    kb_sstore(p, sh, tid, kx_get(p, s)); kb_barrier(p);
+    ops_tree(p, sh, tid, 0);
+    let total = kb_var(p, kb_sload(p, sh, kx_u(p, 0)));
+    let lse = kb_var(p, kx_f(p, 0.0));
+    if (logp != 0) { kx_set(p, lse, kx_add(p, kx_get(p, mx), kb_log(p, kx_get(p, total)))); }
+    kx_set(p, j, tid);
+    kb_loop(p); kb_break_if(p, kx_ge(p, kx_get(p, j), cols));
+    let jj = kx_get(p, j);
+    let visible = kx_lt(p, jj, limit);
+    let xv = kx_mul(p, kx_ld(p, inp, kx_add(p, base, kb_min(p, jj, kx_sub(p, cols, kx_u(p, 1))))), scale);
+    if (logp != 0) { kb_store(p, out, kx_add(p, base, jj), kb_select(p, visible, kx_sub(p, xv, kx_get(p, lse)), kx_f(p, -3.4028234e38))); }
+    else { kb_store(p, out, kx_add(p, base, jj), kb_select(p, visible, kx_div(p, kb_exp(p, kx_sub(p, xv, kx_get(p, mx))), kx_get(p, total)), kx_f(p, 0.0))); }
+    kx_inc(p, j, 256);
+    kb_endloop(p);
+    return kx_put(key, p);
+}
+/// softmax(x * scale) over each row; with causal != 0 row r (counted modulo `seq`) only sees columns 0..r% seq; logp != 0 gives log-softmax
+fn kg_softmax_ex_f32(ctx: *KgCtx, out: *KgBuf, inp: *KgBuf, rows: int, cols: int, scale: float, causal: int, seq: int, logp: int) -> int {
+    if (ops_check(out, rows * cols, "kgpu: output too small") != 0 || ops_check(inp, rows * cols, "kgpu: input too small") != 0) { return -1; }
+    if (rows <= 0 || cols <= 0) { return 0; }
+    if (causal != 0 && seq <= 0) { kg_set_error("kgpu: a causal softmax needs the sequence length"); return -1; }
+    let a = kg_args(); kg_arg_buf(a, inp); kg_arg_buf(a, out); kg_arg_u32(a, cols); kg_arg_f32(a, scale); kg_arg_u32(a, causal != 0 ? seq : 1);
+    return kx_run(ctx, nn_prog_softmax(logp, causal), a, rows, 1, 1);
+}
+fn kg_log_softmax_f32(ctx: *KgCtx, out: *KgBuf, inp: *KgBuf, rows: int, cols: int) -> int { return kg_softmax_ex_f32(ctx, out, inp, rows, cols, 1.0, 0, 1, 1); }
+
+/// scaled dot-product attention for `batch` (batch x heads) independent problems: out = softmax(q k^T * scale [+ causal mask]) v
+/// q [batch, sq, d], k [batch, sk, d], v [batch, sk, d], out [batch, sq, d]; the causal mask needs sq == sk
+fn kg_attention_f32(ctx: *KgCtx, out: *KgBuf, q: *KgBuf, k: *KgBuf, v: *KgBuf, batch: int, sq: int, sk: int, d: int, scale: float, causal: int) -> int {
+    if (causal != 0 && sq != sk) { kg_set_error("kgpu: causal attention needs equal query and key lengths"); return -1; }
+    if (batch <= 0 || sq <= 0 || sk <= 0 || d <= 0) { return 0; }
+    let scores = kg_tmp(ctx, batch * sq * sk * 4);
+    if (scores == null) { return -1; }
+    var r = kg_gemm_batched_f32(ctx, scores, q, k, batch, sq, sk, d, 0, 1, sq * d, sk * d, 1.0);
+    if (r == 0) { r = kg_softmax_ex_f32(ctx, scores, scores, batch * sq, sk, scale, causal, sq, 0); }
+    if (r == 0) { r = kg_gemm_batched_f32(ctx, out, scores, v, batch, sq, d, sk, 0, 0, sq * sk, sk * d, 1.0); }
+    kg_tmp_release(scores);
+    return r;
+}
+
+// ---- 2D convolution (NCHW, direct), pooling, embedding lookup
+fn kg_conv_out_size(inp: int, k: int, stride: int, pad: int) -> int { return (inp + 2 * pad - k) / stride + 1; }
+fn nn_prog_conv(has_bias: int, act: int) -> *KgProg {
+    let key = 0x434F4E00 + has_bias * 16 + act;
+    let c = kx_find(key);
+    if (c != null) { return c; }
+    let p = kb_new("kg_conv2d");
+    let inp = kb_buf(p, KT_F32, 1); let w = kb_buf(p, KT_F32, 1); let bias = kb_buf(p, KT_F32, 1); let out = kb_buf(p, KT_F32, 0);
+    let total = kb_scalar(p, KT_U32); let C = kb_scalar(p, KT_U32); let H = kb_scalar(p, KT_U32); let W = kb_scalar(p, KT_U32);
+    let F = kb_scalar(p, KT_U32); let KH = kb_scalar(p, KT_U32); let KW = kb_scalar(p, KT_U32);
+    let OH = kb_scalar(p, KT_U32); let OW = kb_scalar(p, KT_U32); let stride = kb_scalar(p, KT_U32); let pad = kb_scalar(p, KT_U32);
+    let g = kb_gid_linear(p);
+    kb_return_if(p, kx_ge(p, g, total));
+    let ox = kx_rem(p, g, OW); let t1 = kx_div(p, g, OW);
+    let oy = kx_rem(p, t1, OH); let t2 = kx_div(p, t1, OH);
+    let f = kx_rem(p, t2, F); let nn = kx_div(p, t2, F);
+    let acc = kb_var(p, kx_f(p, 0.0));
+    let c0 = kb_for_begin(p, kx_u(p, 0), C);
+    let ky = kb_for_begin(p, kx_u(p, 0), KH);
+    let kx = kb_for_begin(p, kx_u(p, 0), KW);
+    let iy = kx_sub(p, kb_cast(p, KT_I32, kx_add(p, kx_mul(p, oy, stride), kx_get(p, ky))), kb_cast(p, KT_I32, pad));
+    let ix = kx_sub(p, kb_cast(p, KT_I32, kx_add(p, kx_mul(p, ox, stride), kx_get(p, kx))), kb_cast(p, KT_I32, pad));
+    let ok = kb_land(p, kb_land(p, kb_ge(p, iy, kx_i(p, 0)), kb_lt(p, iy, kb_cast(p, KT_I32, H))), kb_land(p, kb_ge(p, ix, kx_i(p, 0)), kb_lt(p, ix, kb_cast(p, KT_I32, W))));
+    kb_if(p, ok);
+    let iidx = kx_add(p, kx_mul(p, kx_add(p, kx_mul(p, kx_add(p, kx_mul(p, nn, C), kx_get(p, c0)), H), kb_cast(p, KT_U32, iy)), W), kb_cast(p, KT_U32, ix));
+    let widx = kx_add(p, kx_mul(p, kx_add(p, kx_mul(p, kx_add(p, kx_mul(p, f, C), kx_get(p, c0)), KH), kx_get(p, ky)), KW), kx_get(p, kx));
+    kx_set(p, acc, kb_fma(p, kx_ld(p, inp, iidx), kx_ld(p, w, widx), kx_get(p, acc)));
+    kb_endif(p);
+    kb_for_end(p, kx, kx_u(p, 1));
+    kb_for_end(p, ky, kx_u(p, 1));
+    kb_for_end(p, c0, kx_u(p, 1));
+    var res = kx_get(p, acc);
+    if (has_bias != 0) { res = kx_add(p, res, kx_ld(p, bias, f)); }
+    kb_store(p, out, g, kx_act(p, res, act));
+    return kx_put(key, p);
+}
+/// out[n, f, oy, ox] = act(bias[f] + sum over c, ky, kx of in[n, c, oy*stride+ky-pad, ox*stride+kx-pad] * w[f, c, ky, kx]); bias may be null
+fn kg_conv2d_f32(ctx: *KgCtx, out: *KgBuf, inp: *KgBuf, w: *KgBuf, bias: *KgBuf, n: int, c: int, h: int, wd: int, f: int, kh: int, kw: int, stride: int, pad: int, act: int) -> int {
+    if (stride < 1 || pad < 0 || kh < 1 || kw < 1) { kg_set_error("kgpu: bad convolution parameters"); return -1; }
+    let oh = kg_conv_out_size(h, kh, stride, pad); let ow = kg_conv_out_size(wd, kw, stride, pad);
+    if (oh < 1 || ow < 1) { kg_set_error("kgpu: the kernel is larger than the padded input"); return -1; }
+    let total = n * f * oh * ow;
+    if (ops_check(inp, n * c * h * wd, "kgpu: input too small") != 0 || ops_check(w, f * c * kh * kw, "kgpu: weights too small") != 0 || ops_check(out, total, "kgpu: output too small") != 0) { return -1; }
+    if (bias != null && ops_check(bias, f, "kgpu: bias too small") != 0) { return -1; }
+    if (total <= 0) { return 0; }
+    let a = kg_args(); kg_arg_buf(a, inp); kg_arg_buf(a, w); kg_arg_buf(a, bias != null ? bias : w); kg_arg_buf(a, out);
+    kg_arg_u32(a, total); kg_arg_u32(a, c); kg_arg_u32(a, h); kg_arg_u32(a, wd); kg_arg_u32(a, f); kg_arg_u32(a, kh); kg_arg_u32(a, kw);
+    kg_arg_u32(a, oh); kg_arg_u32(a, ow); kg_arg_u32(a, stride); kg_arg_u32(a, pad);
+    return kx_run_1d(ctx, nn_prog_conv(bias != null ? 1 : 0, act), a, total);
+}
+fn nn_prog_pool(avg: int) -> *KgProg {
+    let key = 0x504F4F00 + avg;
+    let cc = kx_find(key);
+    if (cc != null) { return cc; }
+    let p = kb_new("kg_pool2d");
+    let inp = kb_buf(p, KT_F32, 1); let out = kb_buf(p, KT_F32, 0);
+    let total = kb_scalar(p, KT_U32); let H = kb_scalar(p, KT_U32); let W = kb_scalar(p, KT_U32);
+    let OH = kb_scalar(p, KT_U32); let OW = kb_scalar(p, KT_U32); let K = kb_scalar(p, KT_U32); let stride = kb_scalar(p, KT_U32); let pad = kb_scalar(p, KT_U32);
+    let g = kb_gid_linear(p);
+    kb_return_if(p, kx_ge(p, g, total));
+    let ox = kx_rem(p, g, OW); let t1 = kx_div(p, g, OW);
+    let oy = kx_rem(p, t1, OH); let plane = kx_div(p, t1, OH);          // plane = n * C + c
+    let acc = kb_var(p, kx_f(p, avg != 0 ? 0.0 : -3.4028234e38));
+    let ky = kb_for_begin(p, kx_u(p, 0), K);
+    let kx = kb_for_begin(p, kx_u(p, 0), K);
+    let iy = kx_sub(p, kb_cast(p, KT_I32, kx_add(p, kx_mul(p, oy, stride), kx_get(p, ky))), kb_cast(p, KT_I32, pad));
+    let ix = kx_sub(p, kb_cast(p, KT_I32, kx_add(p, kx_mul(p, ox, stride), kx_get(p, kx))), kb_cast(p, KT_I32, pad));
+    let ok = kb_land(p, kb_land(p, kb_ge(p, iy, kx_i(p, 0)), kb_lt(p, iy, kb_cast(p, KT_I32, H))), kb_land(p, kb_ge(p, ix, kx_i(p, 0)), kb_lt(p, ix, kb_cast(p, KT_I32, W))));
+    kb_if(p, ok);
+    let v = kx_ld(p, inp, kx_add(p, kx_mul(p, kx_add(p, kx_mul(p, plane, H), kb_cast(p, KT_U32, iy)), W), kb_cast(p, KT_U32, ix)));
+    kx_set(p, acc, avg != 0 ? kx_add(p, kx_get(p, acc), v) : kb_max(p, kx_get(p, acc), v));
+    kb_endif(p);
+    kb_for_end(p, kx, kx_u(p, 1));
+    kb_for_end(p, ky, kx_u(p, 1));
+    var res = kx_get(p, acc);
+    if (avg != 0) { res = kx_div(p, res, kb_cast(p, KT_F32, kx_mul(p, K, K))); }
+    kb_store(p, out, g, res);
+    return kx_put(key, p);
+}
+/// k x k pooling over [planes, h, w] (planes = n * channels); avg != 0: average (padding counts as zeros), else maximum
+fn kg_pool2d_f32(ctx: *KgCtx, out: *KgBuf, inp: *KgBuf, planes: int, h: int, wd: int, k: int, stride: int, pad: int, avg: int) -> int {
+    if (stride < 1 || pad < 0 || k < 1) { kg_set_error("kgpu: bad pooling parameters"); return -1; }
+    let oh = kg_conv_out_size(h, k, stride, pad); let ow = kg_conv_out_size(wd, k, stride, pad);
+    if (oh < 1 || ow < 1) { kg_set_error("kgpu: the window is larger than the padded input"); return -1; }
+    let total = planes * oh * ow;
+    if (ops_check(inp, planes * h * wd, "kgpu: input too small") != 0 || ops_check(out, total, "kgpu: output too small") != 0) { return -1; }
+    if (total <= 0) { return 0; }
+    let a = kg_args(); kg_arg_buf(a, inp); kg_arg_buf(a, out);
+    kg_arg_u32(a, total); kg_arg_u32(a, h); kg_arg_u32(a, wd); kg_arg_u32(a, oh); kg_arg_u32(a, ow); kg_arg_u32(a, k); kg_arg_u32(a, stride); kg_arg_u32(a, pad);
+    return kx_run_1d(ctx, nn_prog_pool(avg != 0 ? 1 : 0), a, total);
+}
+fn nn_prog_gather() -> *KgProg {
+    let key = 0x47415448;
+    let c = kx_find(key);
+    if (c != null) { return c; }
+    let p = kb_new("kg_gather_rows");
+    let table = kb_buf(p, KT_F32, 1); let idx = kb_buf(p, KT_U32, 1); let out = kb_buf(p, KT_F32, 0);
+    let total = kb_scalar(p, KT_U32); let d = kb_scalar(p, KT_U32); let vocab = kb_scalar(p, KT_U32);
+    let g = kb_gid_linear(p);
+    kb_return_if(p, kx_ge(p, g, total));
+    let row = kx_div(p, g, d); let col = kx_rem(p, g, d);
+    let id = kx_ld(p, idx, row);
+    let v = kb_var(p, kx_f(p, 0.0));
+    kb_if(p, kx_lt(p, id, vocab)); kx_set(p, v, kx_ld(p, table, kx_add(p, kx_mul(p, id, d), col))); kb_endif(p);
+    kb_store(p, out, g, kx_get(p, v));
+    return kx_put(key, p);
+}
+/// out[i, :] = table[idx[i], :]  (an embedding lookup; an index outside the table gives zeros)
+fn kg_gather_rows_f32(ctx: *KgCtx, out: *KgBuf, table: *KgBuf, idx: *KgBuf, n: int, d: int, vocab: int) -> int {
+    if (ops_check(out, n * d, "kgpu: output too small") != 0 || ops_check(table, vocab * d, "kgpu: table too small") != 0 || ops_check(idx, n, "kgpu: indices too small") != 0) { return -1; }
+    if (n <= 0 || d <= 0) { return 0; }
+    let a = kg_args(); kg_arg_buf(a, table); kg_arg_buf(a, idx); kg_arg_buf(a, out); kg_arg_u32(a, n * d); kg_arg_u32(a, d); kg_arg_u32(a, vocab);
+    return kx_run_1d(ctx, nn_prog_gather(), a, n * d);
+}
+
+// ---- strided / broadcasting element-wise work on up to 4 dimensions
+// shape[4], strides in elements (a stride of 0 broadcasts a dimension)
+fn nn_nd_index(p: *KgProg, g: int, d1: int, d2: int, d3: int, s0: int, s1: int, s2: int, s3: int) -> int {
+    let i3 = kx_rem(p, g, d3); let t = kx_div(p, g, d3);
+    let i2 = kx_rem(p, t, d2); let t2 = kx_div(p, t, d2);
+    let i1 = kx_rem(p, t2, d1); let i0 = kx_div(p, t2, d1);
+    return kx_add(p, kx_add(p, kx_mul(p, i0, s0), kx_mul(p, i1, s1)), kx_add(p, kx_mul(p, i2, s2), kx_mul(p, i3, s3)));
+}
+fn nn_prog_bcast(op: int) -> *KgProg {
+    let key = 0x42434100 + op;
+    let c = kx_find(key);
+    if (c != null) { return c; }
+    let p = kb_new("kg_bcast");
+    let x = kb_buf(p, KT_F32, 1); let y = kb_buf(p, KT_F32, 1); let out = kb_buf(p, KT_F32, 0);
+    let n = kb_scalar(p, KT_U32); let d1 = kb_scalar(p, KT_U32); let d2 = kb_scalar(p, KT_U32); let d3 = kb_scalar(p, KT_U32);
+    let a0 = kb_scalar(p, KT_U32); let a1 = kb_scalar(p, KT_U32); let a2 = kb_scalar(p, KT_U32); let a3 = kb_scalar(p, KT_U32);
+    let b0 = kb_scalar(p, KT_U32); let b1 = kb_scalar(p, KT_U32); let b2 = kb_scalar(p, KT_U32); let b3 = kb_scalar(p, KT_U32);
+    let g = kb_gid_linear(p);
+    kb_return_if(p, kx_ge(p, g, n));
+    let u = kx_ld(p, x, nn_nd_index(p, g, d1, d2, d3, a0, a1, a2, a3));
+    let v = kx_ld(p, y, nn_nd_index(p, g, d1, d2, d3, b0, b1, b2, b3));
+    var r = 0;
+    if (op == OP_ADD) { r = kx_add(p, u, v); } else if (op == OP_SUB) { r = kx_sub(p, u, v); } else if (op == OP_MUL) { r = kx_mul(p, u, v); }
+    else if (op == OP_DIV) { r = kx_div(p, u, v); } else if (op == OP_MIN) { r = kb_min(p, u, v); } else if (op == OP_MAX) { r = kb_max(p, u, v); }
+    else { r = kb_pow(p, u, v); }
+    kb_store(p, out, g, r);
+    return kx_put(key, p);
+}
+/// out[i0,i1,i2,i3] = a[...] (op) b[...] with the given strides of a and b (contiguous out)
+fn kg_bcast_f32(ctx: *KgCtx, op: int, out: *KgBuf, a: *KgBuf, b: *KgBuf, shape: *int, sa: *int, sb: *int) -> int {
+    if (op < OP_ADD || op > OP_POW) { kg_set_error("kgpu: unknown binary operation"); return -1; }
+    let n = shape[0] * shape[1] * shape[2] * shape[3];
+    if (n <= 0) { return 0; }
+    if (ops_check(out, n, "kgpu: output too small") != 0) { return -1; }
+    var amax = 0; var bmax = 0;
+    for (i in 0..4) { amax += (shape[i] - 1) * sa[i]; bmax += (shape[i] - 1) * sb[i]; }
+    if (ops_check(a, amax + 1, "kgpu: operand a too small for its strides") != 0 || ops_check(b, bmax + 1, "kgpu: operand b too small for its strides") != 0) { return -1; }
+    let g = kg_args(); kg_arg_buf(g, a); kg_arg_buf(g, b); kg_arg_buf(g, out);
+    kg_arg_u32(g, n); kg_arg_u32(g, shape[1]); kg_arg_u32(g, shape[2]); kg_arg_u32(g, shape[3]);
+    for (i in 0..4) { kg_arg_u32(g, sa[i]); }
+    for (i in 0..4) { kg_arg_u32(g, sb[i]); }
+    return kx_run_1d(ctx, nn_prog_bcast(op), g, n);
+}
+fn nn_prog_copynd() -> *KgProg {
+    let key = 0x43504E44;
+    let c = kx_find(key);
+    if (c != null) { return c; }
+    let p = kb_new("kg_copy_nd");
+    let src = kb_buf(p, KT_F32, 1); let dst = kb_buf(p, KT_F32, 0);
+    let n = kb_scalar(p, KT_U32); let d1 = kb_scalar(p, KT_U32); let d2 = kb_scalar(p, KT_U32); let d3 = kb_scalar(p, KT_U32);
+    let s0 = kb_scalar(p, KT_U32); let s1 = kb_scalar(p, KT_U32); let s2 = kb_scalar(p, KT_U32); let s3 = kb_scalar(p, KT_U32);
+    let e0 = kb_scalar(p, KT_U32); let e1 = kb_scalar(p, KT_U32); let e2 = kb_scalar(p, KT_U32); let e3 = kb_scalar(p, KT_U32);
+    let soff = kb_scalar(p, KT_U32); let doff = kb_scalar(p, KT_U32);
+    let g = kb_gid_linear(p);
+    kb_return_if(p, kx_ge(p, g, n));
+    let si = kx_add(p, soff, nn_nd_index(p, g, d1, d2, d3, s0, s1, s2, s3));
+    let di = kx_add(p, doff, nn_nd_index(p, g, d1, d2, d3, e0, e1, e2, e3));
+    kb_store(p, dst, di, kx_ld(p, src, si));
+    return kx_put(key, p);
+}
+/// dst[doff + sum i*dst_strides] = src[soff + sum i*src_strides] over shape[4]: a permute, slice, concatenation or broadcast copy
+fn kg_copy_nd_f32(ctx: *KgCtx, dst: *KgBuf, src: *KgBuf, shape: *int, dst_strides: *int, src_strides: *int, dst_off: int, src_off: int) -> int {
+    let n = shape[0] * shape[1] * shape[2] * shape[3];
+    if (n <= 0) { return 0; }
+    var smax = src_off; var dmax = dst_off;
+    for (i in 0..4) { smax += (shape[i] - 1) * src_strides[i]; dmax += (shape[i] - 1) * dst_strides[i]; }
+    if (ops_check(src, smax + 1, "kgpu: source too small") != 0 || ops_check(dst, dmax + 1, "kgpu: destination too small") != 0) { return -1; }
+    let g = kg_args(); kg_arg_buf(g, src); kg_arg_buf(g, dst);
+    kg_arg_u32(g, n); kg_arg_u32(g, shape[1]); kg_arg_u32(g, shape[2]); kg_arg_u32(g, shape[3]);
+    for (i in 0..4) { kg_arg_u32(g, src_strides[i]); }
+    for (i in 0..4) { kg_arg_u32(g, dst_strides[i]); }
+    kg_arg_u32(g, src_off); kg_arg_u32(g, dst_off);
+    return kx_run_1d(ctx, nn_prog_copynd(), g, n);
+}

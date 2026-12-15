@@ -1,0 +1,195 @@
+// nn.kc against host references on every device: axis reductions, normalisation, softmax variants, attention, convolution, pooling,
+// embedding lookup, broadcasting and strided copies.
+import "common.kc";
+
+fn rf() -> float { return (t_rand() % 2000) as float / 1000.0 - 1.0; }
+fn hbuf(n: int) -> *f32 { let h = alloc(n * 4 + 8) as *f32; for (i in 0..n) { h[i] = rf(); } return h; }
+fn up(ctx: *KgCtx, h: *f32, n: int) -> *KgBuf { return kg_buffer_from(ctx, h as *u8, n); }
+fn down(b: *KgBuf, n: int) -> *f32 { let h = alloc(n * 4 + 8) as *f32; kg_read(b, 0, h as *u8, n * 4); return h; }
+fn maxdiff(a: *f32, b: *f32, n: int) -> float {
+    var w = 0.0; for (i in 0..n) { var d = a[i] - b[i]; if (d < 0.0) { d = 0.0 - d; } if (d > w) { w = d; } } return w;
+}
+
+fn reductions(ctx: *KgCtx) {
+    // [outer, r, inner]: the strided kernel (inner > 1), the row kernel (inner == 1, r >= 64) and short rows
+    var shapes: int[9] = [4, 33, 5,   3, 300, 1,   6, 7, 1];
+    for (s in 0..3) {
+        let o = shapes[s * 3]; let r = shapes[s * 3 + 1]; let inn = shapes[s * 3 + 2];
+        let n = o * r * inn; let h = hbuf(n); let b = up(ctx, h, n);
+        let out = kg_buffer(ctx, o * inn * 4);
+        var worst = 0.0;
+        for (op in 0..4) {
+            kg_reduce_axis_f32(ctx, out, b, o, r, inn, op);
+            let got = down(out, o * inn);
+            for (a in 0..o) { for (i in 0..inn) {
+                var acc = op == 1 ? 9.0 : (op == 2 ? -9.0 : 0.0);
+                for (k in 0..r) { let v = h[(a * r + k) * inn + i]; if (op == 1) { if (v < acc) { acc = v; } } else if (op == 2) { if (v > acc) { acc = v; } } else { acc += v; } }
+                if (op == 3) { acc = acc / r; }
+                var d = got[a * inn + i] - acc; if (d < 0.0) { d = 0.0 - d; } if (d > worst) { worst = d; }
+            } }
+        }
+        t_check(f"axis reductions sum/min/max/mean [{o},{r},{inn}]", worst < 1e-4);
+        let idx = kg_buffer(ctx, o * inn * 4);
+        kg_argmax_axis_f32(ctx, idx, b, o, r, inn, 0);
+        let gi = alloc(o * inn * 4 + 4) as *u32; kg_read(idx, 0, gi as *u8, o * inn * 4);
+        var bad = 0;
+        for (a in 0..o) { for (i in 0..inn) { var bi = 0; for (k in 1..r) { if (h[(a * r + k) * inn + i] > h[(a * r + bi) * inn + i]) { bi = k; } } if (gi[a * inn + i] != bi) { bad++; } } }
+        t_check(f"argmax along an axis [{o},{r},{inn}]", bad == 0);
+    }
+}
+
+fn norms(ctx: *KgCtx) {
+    let rows = 5; let cols = 300;
+    let h = hbuf(rows * cols); let hg = hbuf(cols); let hb = hbuf(cols);
+    let x = up(ctx, h, rows * cols); let g = up(ctx, hg, cols); let be = up(ctx, hb, cols); let o = kg_buffer(ctx, rows * cols * 4);
+    kg_layernorm_f32(ctx, o, x, g, be, rows, cols, 1e-5);
+    let got = down(o, rows * cols); let want = alloc(rows * cols * 4) as *f32;
+    for (r in 0..rows) {
+        var m = 0.0; for (j in 0..cols) { m += h[r * cols + j]; } m = m / cols;
+        var v = 0.0; for (j in 0..cols) { v += (h[r * cols + j] - m) * (h[r * cols + j] - m); } v = v / cols;
+        for (j in 0..cols) { want[r * cols + j] = (h[r * cols + j] - m) / sqrt(v + 1e-5) * hg[j] + hb[j]; }
+    }
+    t_check("layernorm with gamma and beta", maxdiff(got, want, rows * cols) < 1e-3);
+    kg_layernorm_f32(ctx, o, x, null, null, rows, cols, 1e-5);
+    let got2 = down(o, rows * cols);
+    for (r in 0..rows) {
+        var m = 0.0; for (j in 0..cols) { m += h[r * cols + j]; } m = m / cols;
+        var v = 0.0; for (j in 0..cols) { v += (h[r * cols + j] - m) * (h[r * cols + j] - m); } v = v / cols;
+        for (j in 0..cols) { want[r * cols + j] = (h[r * cols + j] - m) / sqrt(v + 1e-5); }
+    }
+    t_check("layernorm without parameters", maxdiff(got2, want, rows * cols) < 1e-3);
+    kg_rmsnorm_f32(ctx, o, x, g, rows, cols, 1e-6);
+    let got3 = down(o, rows * cols);
+    for (r in 0..rows) {
+        var ms = 0.0; for (j in 0..cols) { ms += h[r * cols + j] * h[r * cols + j]; } ms = ms / cols;
+        for (j in 0..cols) { want[r * cols + j] = h[r * cols + j] / sqrt(ms + 1e-6) * hg[j]; }
+    }
+    t_check("rmsnorm", maxdiff(got3, want, rows * cols) < 1e-3);
+}
+
+fn softmaxes(ctx: *KgCtx) {
+    let rows = 12; let cols = 6;                           // 2 sequences of 6
+    let h = hbuf(rows * cols); let x = up(ctx, h, rows * cols); let o = kg_buffer(ctx, rows * cols * 4);
+    let want = alloc(rows * cols * 4) as *f32;
+    for (mode in 0..3) {                                    // 0 plain scaled, 1 causal, 2 log
+        if (mode == 0) { kg_softmax_ex_f32(ctx, o, x, rows, cols, 2.0, 0, 1, 0); }
+        else if (mode == 1) { kg_softmax_ex_f32(ctx, o, x, rows, cols, 1.5, 1, 6, 0); }
+        else { kg_log_softmax_f32(ctx, o, x, rows, cols); }
+        let got = down(o, rows * cols);
+        for (r in 0..rows) {
+            let sc = mode == 0 ? 2.0 : (mode == 1 ? 1.5 : 1.0);
+            let lim = mode == 1 ? (r % 6) + 1 : cols;
+            var mx = -1e30; for (j in 0..lim) { if (h[r * cols + j] * sc > mx) { mx = h[r * cols + j] * sc; } }
+            var s = 0.0; for (j in 0..lim) { s += exp(h[r * cols + j] * sc - mx); }
+            for (j in 0..cols) {
+                if (mode == 2) { want[r * cols + j] = h[r * cols + j] - mx - log(s); }
+                else { want[r * cols + j] = j < lim ? exp(h[r * cols + j] * sc - mx) / s : 0.0; }
+            }
+        }
+        t_check(mode == 0 ? "softmax with scale" : (mode == 1 ? "causal softmax" : "log-softmax"), maxdiff(got, want, rows * cols) < 1e-4);
+    }
+}
+
+fn attention(ctx: *KgCtx) {
+    let B = 3; let S = 9; let D = 5;
+    let hq = hbuf(B * S * D); let hk = hbuf(B * S * D); let hv = hbuf(B * S * D);
+    let q = up(ctx, hq, B * S * D); let k = up(ctx, hk, B * S * D); let v = up(ctx, hv, B * S * D); let o = kg_buffer(ctx, B * S * D * 4);
+    let want = alloc(B * S * D * 4) as *f32;
+    for (causal in 0..2) {
+        t_check("attention runs", kg_attention_f32(ctx, o, q, k, v, B, S, S, D, 0.5, causal) == 0);
+        let got = down(o, B * S * D);
+        for (b in 0..B) { for (i in 0..S) {
+            let lim = causal != 0 ? i + 1 : S;
+            var sc: float[9]; var mx = -1e30;
+            for (j in 0..lim) { var d = 0.0; for (t in 0..D) { d += hq[(b * S + i) * D + t] * hk[(b * S + j) * D + t]; } sc[j] = d * 0.5; if (sc[j] > mx) { mx = sc[j]; } }
+            var s = 0.0; for (j in 0..lim) { sc[j] = exp(sc[j] - mx); s += sc[j]; }
+            for (t in 0..D) { var acc = 0.0; for (j in 0..lim) { acc += sc[j] / s * hv[(b * S + j) * D + t]; } want[(b * S + i) * D + t] = acc; }
+        } }
+        t_check(causal != 0 ? "causal attention matches the host" : "attention matches the host", maxdiff(got, want, B * S * D) < 1e-3);
+    }
+}
+
+fn conv_pool(ctx: *KgCtx) {
+    let N = 2; let C = 3; let H = 9; let W = 8; let F = 4; let KH = 3; let KW = 3; let stride = 2; let pad = 1;
+    let OH = kg_conv_out_size(H, KH, stride, pad); let OW = kg_conv_out_size(W, KW, stride, pad);
+    let hi = hbuf(N * C * H * W); let hw = hbuf(F * C * KH * KW); let hb = hbuf(F);
+    let xi = up(ctx, hi, N * C * H * W); let xw = up(ctx, hw, F * C * KH * KW); let xb = up(ctx, hb, F); let o = kg_buffer(ctx, N * F * OH * OW * 4);
+    t_check("conv2d runs", kg_conv2d_f32(ctx, o, xi, xw, xb, N, C, H, W, F, KH, KW, stride, pad, ACT_RELU) == 0);
+    let got = down(o, N * F * OH * OW); let want = alloc(N * F * OH * OW * 4) as *f32;
+    for (n in 0..N) { for (f in 0..F) { for (oy in 0..OH) { for (ox in 0..OW) {
+        var acc = hb[f];
+        for (c in 0..C) { for (ky in 0..KH) { for (kx in 0..KW) {
+            let iy = oy * stride + ky - pad; let ix = ox * stride + kx - pad;
+            if (iy >= 0 && iy < H && ix >= 0 && ix < W) { acc += hi[((n * C + c) * H + iy) * W + ix] * hw[((f * C + c) * KH + ky) * KW + kx]; }
+        } } }
+        want[((n * F + f) * OH + oy) * OW + ox] = acc > 0.0 ? acc : 0.0;
+    } } } }
+    t_check("conv2d with stride, padding, bias and relu", maxdiff(got, want, N * F * OH * OW) < 1e-4);
+    // 2x2 pooling, stride 2
+    let planes = N * C; let ph = kg_conv_out_size(H, 2, 2, 0); let pw = kg_conv_out_size(W, 2, 2, 0);
+    let po = kg_buffer(ctx, planes * ph * pw * 4);
+    for (avg in 0..2) {
+        kg_pool2d_f32(ctx, po, xi, planes, H, W, 2, 2, 0, avg);
+        let gp = down(po, planes * ph * pw); var worst = 0.0;
+        for (pl in 0..planes) { for (y in 0..ph) { for (x in 0..pw) {
+            var best = -9.0; var sum = 0.0;
+            for (a in 0..2) { for (b in 0..2) { let v = hi[(pl * H + y * 2 + a) * W + x * 2 + b]; if (v > best) { best = v; } sum += v; } }
+            let w = avg != 0 ? sum / 4.0 : best;
+            var d = gp[(pl * ph + y) * pw + x] - w; if (d < 0.0) { d = 0.0 - d; } if (d > worst) { worst = d; }
+        } } }
+        t_check(avg != 0 ? "average pooling" : "max pooling", worst < 1e-5);
+    }
+}
+
+fn gather_bcast(ctx: *KgCtx) {
+    let V = 10; let D = 7; let n = 6;
+    let ht = hbuf(V * D); let t = up(ctx, ht, V * D);
+    let hidx = alloc(n * 4) as *u32; hidx[0] = 3; hidx[1] = 0; hidx[2] = 9; hidx[3] = 3; hidx[4] = 77; hidx[5] = 5;
+    let idx = kg_buffer_from(ctx, hidx as *u8, n); let o = kg_buffer(ctx, n * D * 4);
+    kg_gather_rows_f32(ctx, o, t, idx, n, D, V);
+    let g = down(o, n * D); var bad = 0;
+    for (i in 0..n) { for (j in 0..D) { let want = hidx[i] < V ? ht[hidx[i] * D + j] : 0.0; if (g[i * D + j] != want) { bad++; } } }
+    t_check("embedding lookup (out-of-range index gives zeros)", bad == 0);
+    // [2,3,4,5] + a bias broadcast over the first three dimensions, and a row vector times a column vector
+    var shape: int[4] = [2, 3, 4, 5];
+    let na = 2 * 3 * 4 * 5;
+    let ha = hbuf(na); let hb = hbuf(5);
+    let a = up(ctx, ha, na); let b = up(ctx, hb, 5); let out = kg_buffer(ctx, na * 4);
+    var sa: int[4] = [60, 20, 5, 1]; var sb: int[4] = [0, 0, 0, 1];
+    kg_bcast_f32(ctx, OP_ADD, out, a, b, &shape[0], &sa[0], &sb[0]);
+    let go = down(out, na); bad = 0;
+    for (i in 0..na) { if (!t_near(go[i], ha[i] + hb[i % 5], 1e-5)) { bad++; } }
+    t_check("broadcast add over leading dimensions", bad == 0);
+    var shp2: int[4] = [1, 1, 4, 5]; var s2a: int[4] = [0, 0, 1, 0]; var s2b: int[4] = [0, 0, 0, 1];
+    let c1 = up(ctx, hbuf(4), 4); let hc = down(c1, 4); let r1 = up(ctx, hb, 5); let o2 = kg_buffer(ctx, 20 * 4);
+    kg_bcast_f32(ctx, OP_MUL, o2, c1, r1, &shp2[0], &s2a[0], &s2b[0]);
+    let g2 = down(o2, 20); bad = 0;
+    for (i in 0..4) { for (j in 0..5) { if (!t_near(g2[i * 5 + j], hc[i] * hb[j], 1e-5)) { bad++; } } }
+    t_check("broadcast outer product", bad == 0);
+    // a transposing copy of [4, 5] into [5, 4], and a slice copy into the middle of a larger buffer
+    let m = up(ctx, ha, 20); let tr = kg_buffer(ctx, 20 * 4);
+    var cs: int[4] = [1, 1, 4, 5]; var ss: int[4] = [0, 0, 5, 1]; var ds: int[4] = [0, 0, 1, 4];
+    cs[0] = 1; cs[1] = 1; cs[2] = 4; cs[3] = 5;
+    kg_copy_nd_f32(ctx, tr, m, &cs[0], &ds[0], &ss[0], 0, 0);
+    let gt = down(tr, 20); bad = 0;
+    for (i in 0..4) { for (j in 0..5) { if (gt[j * 4 + i] != ha[i * 5 + j]) { bad++; } } }
+    t_check("transposing strided copy", bad == 0);
+    let big = kg_buffer(ctx, 100 * 4); kg_fill_f32(ctx, big, 100, -1.0);
+    var ds2: int[4] = [0, 0, 10, 1];
+    kg_copy_nd_f32(ctx, big, m, &cs[0], &ds2[0], &ss[0], 13, 0);
+    let gb = down(big, 100); bad = 0;
+    for (i in 0..4) { for (j in 0..5) { if (gb[13 + i * 10 + j] != ha[i * 5 + j]) { bad++; } } }
+    t_check("slice copy into a larger buffer leaves the rest alone", bad == 0 && gb[0] == -1.0 && gb[99] == -1.0);
+}
+
+fn main() -> int {
+    for (d in 0..kg_device_count()) {
+        let ctx = kg_open(d);
+        if (ctx == null) { t_check("open", false); continue; }
+        println("==", kg_describe(ctx));
+        reductions(ctx); norms(ctx); softmaxes(ctx); attention(ctx); conv_pool(ctx); gather_bcast(ctx);
+        t_check("no out-of-range access on the CPU device", ctx->oob == 0);
+        kg_close(ctx);
+    }
+    return t_done();
+}

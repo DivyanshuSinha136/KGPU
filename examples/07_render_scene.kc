@@ -1,0 +1,29 @@
+// Build a 3D scene by hand and render it with the kgpu graphics engine: a checker floor, a shiny sphere, a torus and a cube lit by a sun and a
+// point light, with shadows.  Writes scene.png.      kcs run examples/07_render_scene.kc      (KGPU_BACKEND=cuda|vulkan|d3d12|opencl|cpu)
+import "../kgpu.kc";
+
+fn main() -> int {
+    let ctx = kg_open_best();
+    println("device:", kg_describe(ctx));
+    let s = gfx_scene(ctx);
+    let floor_m = gfx_add_mesh(s, gfx_plane(20.0, 20.0, 8)); let ball = gfx_add_mesh(s, gfx_sphere(1.0, 48, 24)); let ring = gfx_add_mesh(s, gfx_torus(1.0, 0.35, 48, 24)); let box = gfx_add_mesh(s, gfx_cube(1.5));
+    let checker = gfx_material(s, 0.85, 0.85, 0.85, 0.05, 8.0, 0.0); gfx_mat_checker(s, checker, 0.2, 0.22, 0.28, 10.0);
+    let red = gfx_material(s, 0.85, 0.1, 0.08, 0.8, 60.0, 0.0); let gold = gfx_material(s, 0.95, 0.7, 0.2, 0.9, 90.0, 0.0); let blue = gfx_material(s, 0.15, 0.3, 0.9, 0.5, 30.0, 0.0);
+    gfx_add_instance(s, floor_m, gm_translate(0.0, -1.0, 0.0), checker);
+    gfx_add_instance(s, ball, gm_translate(-2.5, 0.0, 0.0), red);
+    gfx_add_instance(s, ring, gm_rotate(1.0, 0.3, 0.0, 1.1), gold);
+    gfx_add_instance(s, box, gm_mul(gm_translate(2.6, -0.25, 0.0), gm_rotate(0.0, 1.0, 0.0, 0.6)), blue);
+    gfx_directional_light(s, -0.6, -1.0, -0.5, 1.0, 0.96, 0.88, 0.9);
+    gfx_point_light(s, 3.0, 3.0, 3.5, 0.6, 0.7, 1.0, 1.2, 5.0);
+    s->shadows = 1;
+    let cam = gfx_camera(0.0, 3.0, 8.0, 0.0, 0.0, 0.0, 45.0);
+    let w = 640; let h = 360;
+    let t0 = kg_now();
+    let rgba = gfx_render_rgba(s, cam, w, h, 2, GFX_TONE_GAMMA, 1.0);          // 2x2 supersampling
+    if (rgba == null) { println("render failed:", kg_error()); return 1; }
+    println(f"rendered {w}x{h} in {fx_ms(kg_now() - t0)} ms");
+    gfx_save_png("scene.png", rgba, w, h);
+    println("wrote scene.png");
+    return 0;
+}
+fn fx_ms(s: float) -> int { return (s * 1000.0) as int; }

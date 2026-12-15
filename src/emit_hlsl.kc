@@ -1,0 +1,126 @@
+// emit_hlsl.kc -- KGIR to HLSL (shader model 5.0 compute shaders) for the Direct3D 12 backend; compiled at run time with d3dcompiler_47.
+// Buffers are RWByteAddressBuffers u0..u7 (bound as root UAVs), scalars are root constants in cbuffer b0 (all uint; f32 values travel as
+// bits) followed by the dispatch size (kg_ngx, kg_ngy, kg_ngz: HLSL has no built-in for the number of groups).
+// Author: Divyanshu Sinha (MIT License)
+import "ir.kc";
+
+fn kg_hex8(v: int) -> *u8 { let d = "0123456789ABCDEF"; let s = kg_sb_new(); var i = 28; while (i >= 0) { kg_sb_c(s, d[(v >> i) & 15]); i = i - 4; } return kg_sb_str(s); }
+fn hl_t(t: int) -> *u8 { return t == KT_U32 ? "uint" : (t == KT_I32 ? "int" : (t == KT_F32 ? "float" : "bool")); }
+fn hl_n(p: *KgProg, id: int) -> *u8 {
+    let q = &p->ins[id];
+    if (q->op == K_BUF) { return f"b{q->imm}"; }
+    if (q->op == K_SHARED) { return f"sh{q->imm}"; }
+    return f"v{id}";
+}
+fn hl_l(s: *KgSb, ind: int, line: *u8) { for (i in 0..ind) { kg_sb_s(s, "  "); } kg_sb_s(s, line); kg_sb_c(s, '\n'); }
+fn hl_bits(t: int, e: *u8) -> *u8 { return t == KT_U32 ? e : f"as{t == KT_F32 ? "float" : "int"}({e})"; }          // an uint expression -> the type t
+fn hl_raw(t: int, e: *u8) -> *u8 { return t == KT_U32 ? e : f"asuint({e})"; }                                        // a value of type t -> its bits
+fn hl_cmp(op: int) -> *u8 { return op == K_EQ ? "==" : (op == K_NE ? "!=" : (op == K_LT ? "<" : (op == K_LE ? "<=" : (op == K_GT ? ">" : ">=")))); }
+fn hl_fn(op: int) -> *u8 {
+    return match (op) {
+        K_SQRT => "sqrt", K_RSQRT => "rsqrt", K_SIN => "sin", K_COS => "cos", K_TAN => "tan", K_EXP => "exp", K_LOG => "log", K_EXP2 => "exp2", K_LOG2 => "log2",
+        K_FLOOR => "floor", K_CEIL => "ceil", K_TRUNC => "trunc", K_TANH => "tanh", K_ASIN => "asin", K_ACOS => "acos", K_ATAN => "atan", K_SINH => "sinh", K_COSH => "cosh", _ => "abs"
+    };
+}
+
+fn kg_emit_hlsl(p: *KgProg) -> *u8 {
+    let s = kg_sb_new();
+    kg_sb_s(s, f"// kgpu {p->name}\n");
+    kg_sb_s(s, "static float kg_round(float x) { float t = trunc(x); return (abs(x - t) >= 0.5) ? t + (x < 0.0 ? -1.0 : 1.0) : t; }\n");
+    kg_sb_s(s, "static float kg_pow(float a, float b) {\n  float r = exp2(b * log2(abs(a)));\n  float bi = trunc(b); bool isint = (bi == b); bool odd = (bi - 2.0 * trunc(bi * 0.5)) != 0.0;\n");
+    kg_sb_s(s, "  if (a < 0.0) { r = isint ? (odd ? -r : r) : asfloat(0x7FC00000u); }\n  return (b == 0.0) ? 1.0 : r;\n}\n");
+    kg_sb_s(s, "static float kg_atan2(float y, float x) { return atan2(y, x); }\n");
+    for (i in 0..p->nbuf) { kg_sb_s(s, f"RWByteAddressBuffer b{i} : register(u{i});\n"); }
+    kg_sb_s(s, "cbuffer kg_args : register(b0) {\n");
+    for (i in 0..p->nsc) { kg_sb_s(s, f"  uint s{i};\n"); }
+    kg_sb_s(s, "  uint kg_ngx; uint kg_ngy; uint kg_ngz;\n};\n");
+    for (i in 0..p->nsh) { kg_sb_s(s, f"groupshared {hl_t(p->sh_ty[i])} sh{i}[{p->sh_len[i]}];\n"); }
+    kg_sb_s(s, f"[numthreads({p->lx}, {p->ly}, {p->lz})]\nvoid main(uint3 kg_gid : SV_DispatchThreadID, uint3 kg_lid : SV_GroupThreadID, uint3 kg_grp : SV_GroupID) {{\n");
+    var ind = 1;
+    for (i in 0..p->n) {
+        let q = &p->ins[i]; let op = q->op;
+        if (op == K_BUF || op == K_SHARED) { continue; }
+        let T = hl_t(q->ty); let D = f"v{i}";
+        let A = q->a >= 0 && q->a < p->n ? hl_n(p, q->a) : "0"; let B = q->b >= 0 && q->b < p->n ? hl_n(p, q->b) : "0"; let C = q->c >= 0 && q->c < p->n ? hl_n(p, q->c) : "0";
+        let ta = q->a >= 0 && q->a < p->n ? p->ins[q->a].ty : 0;
+        var e: *u8 = null;                                                           // an expression for the value; statements are written directly
+        if (op == K_IF) { hl_l(s, ind, f"if ({A}) {{"); ind++; continue; }
+        if (op == K_ELSE) { ind--; hl_l(s, ind, "} else {"); ind++; continue; }
+        if (op == K_ENDIF || op == K_ENDLOOP) { ind--; hl_l(s, ind, "}"); continue; }
+        if (op == K_LOOP) { hl_l(s, ind, "[loop] while (true) {"); ind++; continue; }
+        if (op == K_BREAKIF) { hl_l(s, ind, f"if ({A}) break;"); continue; }
+        if (op == K_RETIF) { hl_l(s, ind, f"if ({A}) return;"); continue; }
+        if (op == K_BARRIER) { hl_l(s, ind, "GroupMemoryBarrierWithGroupSync();"); continue; }
+        if (op == K_STORE) { let bt = p->ins[q->a].ty; hl_l(s, ind, f"{A}.Store((uint){B} * 4u, {hl_raw(bt, C)});"); continue; }
+        if (op == K_SSTORE) { hl_l(s, ind, f"{A}[{B}] = {C};"); continue; }
+        if (op == K_SET) { hl_l(s, ind, f"{A} = {B};"); continue; }
+        if (op == K_VAR || op == K_GET) { hl_l(s, ind, f"{T} {D} = {A};"); continue; }
+        if (op == K_CONST) {
+            if (q->ty == KT_F32) { e = f"asfloat(0x{kg_hex8(q->imm)}u)"; }
+            else if (q->ty == KT_U32) { e = f"{q->imm & 0xFFFFFFFF}u"; }
+            else if (q->ty == KT_I32) { e = q->imm == -2147483648 ? "(int)0x80000000u" : f"{q->imm}"; }
+            else { e = q->imm != 0 ? "true" : "false"; }
+        }
+        else if (op == K_PARAM) { e = q->ty == KT_U32 ? f"s{q->imm}" : (q->ty == KT_BOOL ? f"(s{q->imm} != 0)" : f"{hl_bits(q->ty, f"s{q->imm}")}"); }
+        else if (op == K_BUILTIN) {
+            let k = q->imm; let dn = k % 3 == 0 ? "x" : (k % 3 == 1 ? "y" : "z");
+            e = k < KB_LID ? f"kg_gid.{dn}" : (k < KB_GROUP ? f"kg_lid.{dn}" : (k < KB_NGROUPS ? f"kg_grp.{dn}" : f"kg_ng{dn}"));
+        }
+        else if (op >= K_ADD && op <= K_SHR) {
+            if (op == K_ADD) { e = f"({A} + {B})"; } else if (op == K_SUB) { e = f"({A} - {B})"; } else if (op == K_MUL) { e = f"({A} * {B})"; }
+            else if (op == K_DIV) { e = f"({A} / {B})"; } else if (op == K_REM) { e = f"({A} % {B})"; }
+            else if (op == K_MIN) { e = f"min({A}, {B})"; } else if (op == K_MAX) { e = f"max({A}, {B})"; }
+            else if (op == K_AND) { e = f"({A} & {B})"; } else if (op == K_OR) { e = f"({A} | {B})"; } else if (op == K_XOR) { e = f"({A} ^ {B})"; }
+            else if (op == K_SHL) { e = f"({A} << ({B} & 31))"; } else { e = f"({A} >> ({B} & 31))"; }
+        }
+        else if (op >= K_EQ && op <= K_GE) { e = f"({A} {hl_cmp(op)} {B})"; }
+        else if (op == K_LAND) { e = f"({A} && {B})"; } else if (op == K_LOR) { e = f"({A} || {B})"; }
+        else if (op == K_NEG) { e = q->ty == KT_U32 ? f"(0u - {A})" : f"(-{A})"; }
+        else if (op == K_NOT) { e = f"(~{A})"; } else if (op == K_LNOT) { e = f"(!{A})"; }
+        else if (op == K_ABS) { e = q->ty == KT_U32 ? A : f"abs({A})"; }
+        else if (op == K_CAST) {
+            if (q->ty == KT_BOOL) { e = ta == KT_F32 ? f"({A} != 0.0)" : f"({A} != 0)"; }
+            else if (ta == KT_BOOL) { e = q->ty == KT_F32 ? f"({A} ? 1.0 : 0.0)" : f"(({A}) ? 1 : 0)"; if (q->ty == KT_U32) { e = f"(({A}) ? 1u : 0u)"; } }
+            else { e = f"(({T}){A})"; }
+        }
+        else if (op == K_SELECT) { e = f"({A} ? {B} : {C})"; }
+        else if (op == K_BITCAST) { e = q->ty == KT_F32 ? f"asfloat({A})" : (q->ty == KT_U32 ? f"asuint({A})" : f"asint({A})"); }
+        else if (op == K_POPC) { e = q->ty == KT_U32 ? f"countbits({A})" : f"((int)countbits(asuint({A})))"; }
+        else if (op == K_CLZ) { e = q->ty == KT_U32 ? f"(31u - firstbithigh({A}))" : f"((int)(31u - firstbithigh(asuint({A}))))"; }
+        else if (op == K_CTZ) { e = q->ty == KT_U32 ? f"(({A}) == 0u ? 32u : firstbitlow({A}))" : f"((int)((asuint({A})) == 0u ? 32u : firstbitlow(asuint({A}))))"; }
+        else if (op == K_ROUND) { e = f"kg_round({A})"; }
+        else if (op == K_ATAN2) { e = f"atan2({A}, {B})"; }
+        else if (op == K_POW) { e = f"kg_pow({A}, {B})"; }
+        else if (op == K_FMA) { e = f"mad({A}, {B}, {C})"; }
+        else if (op == K_SIGN) { e = f"((float)sign({A}))"; }
+        else if (op == K_FRACT) { e = f"min({A} - floor({A}), asfloat(0x3f7fffffu))"; }
+        else if (op == K_ISNAN) { e = f"isnan({A})"; } else if (op == K_ISINF) { e = f"isinf({A})"; }
+        else if (op >= K_SQRT && op <= K_ATAN) { e = f"{hl_fn(op)}({A})"; }
+        else if (op == K_SINH || op == K_COSH) { e = f"{hl_fn(op)}({A})"; }
+        else if (op == K_LOAD) { e = hl_bits(q->ty, f"{A}.Load((uint){B} * 4u)"); }
+        else if (op == K_SLOAD) { e = f"{A}[{B}]"; }
+        else if (op >= K_ATOM_ADD && op <= K_ATOM_CAS) {
+            let bt = p->ins[q->a].ty; let off = f"((uint){B} * 4u)"; let val = hl_raw(bt, C);
+            hl_l(s, ind, f"uint o{i};");
+            if (op == K_ATOM_ADD) { hl_l(s, ind, f"{A}.InterlockedAdd({off}, {val}, o{i});"); }
+            else if (op == K_ATOM_AND) { hl_l(s, ind, f"{A}.InterlockedAnd({off}, {val}, o{i});"); }
+            else if (op == K_ATOM_OR) { hl_l(s, ind, f"{A}.InterlockedOr({off}, {val}, o{i});"); }
+            else if (op == K_ATOM_XOR) { hl_l(s, ind, f"{A}.InterlockedXor({off}, {val}, o{i});"); }
+            else if (op == K_ATOM_XCHG) { hl_l(s, ind, f"{A}.InterlockedExchange({off}, {val}, o{i});"); }
+            else if (op == K_ATOM_CAS) { hl_l(s, ind, f"{A}.InterlockedCompareExchange({off}, {val}, {hl_raw(bt, hl_n(p, q->d))}, o{i});"); }
+            else if (bt == KT_I32) {                                                // signed min / max: HLSL only has the unsigned forms
+                hl_l(s, ind, f"o{i} = {A}.Load({off}); uint e{i};");
+                hl_l(s, ind, "[loop] while (true) {");
+                hl_l(s, ind + 1, f"int cur{i} = asint(o{i}); int nv{i} = {op == K_ATOM_MIN ? "min" : "max"}(cur{i}, (int){C}); if (nv{i} == cur{i}) break;");
+                hl_l(s, ind + 1, f"{A}.InterlockedCompareExchange({off}, o{i}, asuint(nv{i}), e{i}); if (e{i} == o{i}) break; o{i} = e{i};");
+                hl_l(s, ind, "}");
+            }
+            else { hl_l(s, ind, f"{A}.Interlocked{op == K_ATOM_MIN ? "Min" : "Max"}({off}, {val}, o{i});"); }
+            e = hl_bits(q->ty, f"o{i}");
+        }
+        else { e = "0"; hl_l(s, ind, f"// unsupported op {op}"); }
+        hl_l(s, ind, f"{T} {D} = {e};");
+    }
+    kg_sb_s(s, "}\n");
+    return kg_sb_str(s);
+}

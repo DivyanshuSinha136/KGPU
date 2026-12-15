@@ -1,0 +1,182 @@
+// linalg.kc -- dense linear algebra: a register-tiled, batched GEMM with a fused epilogue, attention, matrix-vector products.
+// Author: Divyanshu Sinha (MIT License)
+import "kbx.kc";
+
+// ---- GEMM:  C[b] = act(alpha * op(A[b]) * op(B[b]) + beta * C[b] + bias)   for every matrix b of a batch
+// Each work-group computes a 64 x 64 tile of C with 16 x 16 invocations holding 4 x 4 results each; A and B tiles of 64 x 16 travel
+// through shared memory.  Strides are in elements, so any layout (row-major, transposed, a view with a leading dimension) works.
+struct KgGemm {
+    m: int, n: int, k: int,
+    a: *KgBuf, b: *KgBuf, c: *KgBuf, bias: *KgBuf,          // bias: n values added to every row, or null
+    ta: int, tb: int,                                        // A is stored k x m / B is stored n x k
+    alpha: float, beta: float, act: int,
+    batch: int, a_bs: int, b_bs: int, c_bs: int,             // distance between the matrices of a batch (0: the same matrix for all)
+    lda: int, ldb: int, ldc: int,                            // row strides; 0 = tight
+    a_off: int, b_off: int, c_off: int                       // element offsets of the first matrix
+}
+fn kg_gemm_init(g: *KgGemm) {
+    memset(g as *u8, 0, sizeof(KgGemm));
+    g->alpha = 1.0; g->batch = 1;
+}
+
+fn lin_prog_gemm(ta: int, tb: int, act: int, has_bias: int) -> *KgProg {
+    let key = 0x47454D4D00 + ta * 4096 + tb * 2048 + act * 16 + has_bias;
+    let c = kx_find(key);
+    if (c != null) { return c; }
+    let p = kb_new("kg_gemm");
+    kb_local_size(p, 16, 16, 1);
+    let A = kb_buf(p, KT_F32, 1); let B = kb_buf(p, KT_F32, 1); let C = kb_buf(p, KT_F32, 0); let BIAS = kb_buf(p, KT_F32, 1);
+    let M = kb_scalar(p, KT_U32); let N = kb_scalar(p, KT_U32); let K = kb_scalar(p, KT_U32);
+    let a_rs = kb_scalar(p, KT_U32); let a_cs = kb_scalar(p, KT_U32); let b_rs = kb_scalar(p, KT_U32); let b_cs = kb_scalar(p, KT_U32);
+    let ldc = kb_scalar(p, KT_U32); let alpha = kb_scalar(p, KT_F32); let beta = kb_scalar(p, KT_F32);
+    let a_bs = kb_scalar(p, KT_U32); let b_bs = kb_scalar(p, KT_U32); let c_bs = kb_scalar(p, KT_U32);
+    let a_off = kb_scalar(p, KT_U32); let b_off = kb_scalar(p, KT_U32); let c_off = kb_scalar(p, KT_U32);
+    let As = kb_shared(p, KT_F32, 1024); let Bs = kb_shared(p, KT_F32, 1024);
+    let tx = kb_lid(p, 0); let ty = kb_lid(p, 1);
+    let tid = kx_add(p, kx_mu(p, ty, 16), tx);
+    let bz = kb_group(p, 2);
+    let abase = kx_add(p, a_off, kx_mul(p, bz, a_bs));
+    let bbase = kx_add(p, b_off, kx_mul(p, bz, b_bs));
+    let cbase = kx_add(p, c_off, kx_mul(p, bz, c_bs));
+    let row0 = kx_mu(p, kb_group(p, 1), 64);
+    let col0 = kx_mu(p, kb_group(p, 0), 64);
+    var acc: int[16];
+    for (i in 0..16) { acc[i] = kb_var(p, kx_f(p, 0.0)); }
+    let kt = kb_var(p, kx_u(p, 0));
+    kb_loop(p);
+    kb_break_if(p, kx_ge(p, kx_get(p, kt), K));
+    let k0 = kx_get(p, kt);
+    // load the A tile (64 rows x 16 k) and the B tile (16 k x 64 columns) into shared memory, 4 elements per invocation each
+    for (e in 0..4) {
+        let idx = kx_au(p, tid, 256 * e);
+        var m_l = 0; var k_l = 0;
+        if (ta == 0) { m_l = kb_shr(p, idx, kx_u(p, 4)); k_l = kb_and(p, idx, kx_u(p, 15)); }       // k fastest: contiguous in a row-major A
+        else { m_l = kb_and(p, idx, kx_u(p, 63)); k_l = kb_shr(p, idx, kx_u(p, 6)); }
+        let gm = kx_add(p, row0, m_l); let gk = kx_add(p, k0, k_l);
+        let av = kb_var(p, kx_f(p, 0.0));
+        kb_if(p, kb_land(p, kx_lt(p, gm, M), kx_lt(p, gk, K)));
+        kx_set(p, av, kx_ld(p, A, kx_add(p, abase, kx_add(p, kx_mul(p, gm, a_rs), kx_mul(p, gk, a_cs)))));
+        kb_endif(p);
+        kb_sstore(p, As, kx_add(p, kx_mu(p, k_l, 64), m_l), kx_get(p, av));
+        var n_l = 0; var kb_l = 0;
+        if (tb == 0) { n_l = kb_and(p, idx, kx_u(p, 63)); kb_l = kb_shr(p, idx, kx_u(p, 6)); }      // n fastest: contiguous in a row-major B
+        else { kb_l = kb_and(p, idx, kx_u(p, 15)); n_l = kb_shr(p, idx, kx_u(p, 4)); }
+        let gn = kx_add(p, col0, n_l); let gk2 = kx_add(p, k0, kb_l);
+        let bv = kb_var(p, kx_f(p, 0.0));
+        kb_if(p, kb_land(p, kx_lt(p, gn, N), kx_lt(p, gk2, K)));
+        kx_set(p, bv, kx_ld(p, B, kx_add(p, bbase, kx_add(p, kx_mul(p, gk2, b_rs), kx_mul(p, gn, b_cs)))));
+        kb_endif(p);
+        kb_sstore(p, Bs, kx_add(p, kx_mu(p, kb_l, 64), n_l), kx_get(p, bv));
+    }
+    kb_barrier(p);
+    let kk = kb_for_begin(p, kx_u(p, 0), kx_u(p, 16));
+    let kkv = kx_get(p, kk);
+    let arow = kx_mu(p, kkv, 64);
+    var av4: int[4]; var bv4: int[4];
+    for (i in 0..4) { av4[i] = kb_sload(p, As, kx_add(p, arow, kx_au(p, ty, 16 * i))); }
+    for (j in 0..4) { bv4[j] = kb_sload(p, Bs, kx_add(p, arow, kx_au(p, tx, 16 * j))); }
+    for (i in 0..4) { for (j in 0..4) {
+        kx_set(p, acc[i * 4 + j], kb_fma(p, av4[i], bv4[j], kx_get(p, acc[i * 4 + j])));
+    } }
+    kb_for_end(p, kk, kx_u(p, 1));
+    kb_barrier(p);
+    kx_inc(p, kt, 16);
+    kb_endloop(p);
+    // epilogue
+    for (i in 0..4) { for (j in 0..4) {
+        let r = kx_add(p, row0, kx_au(p, ty, 16 * i)); let cc = kx_add(p, col0, kx_au(p, tx, 16 * j));
+        kb_if(p, kb_land(p, kx_lt(p, r, M), kx_lt(p, cc, N)));
+        let ci = kx_add(p, cbase, kx_add(p, kx_mul(p, r, ldc), cc));
+        let v = kb_var(p, kx_mul(p, kx_get(p, acc[i * 4 + j]), alpha));
+        kb_if(p, kb_ne(p, beta, kx_f(p, 0.0)));
+        kx_set(p, v, kb_fma(p, beta, kx_ld(p, C, ci), kx_get(p, v)));
+        kb_endif(p);
+        if (has_bias != 0) { kx_set(p, v, kx_add(p, kx_get(p, v), kx_ld(p, BIAS, cc))); }
+        kb_store(p, C, ci, kx_act(p, kx_get(p, v), act));
+        kb_endif(p);
+    } }
+    return kx_put(key, p);
+}
+
+/// the general entry point: see KgGemm
+fn kg_gemm(ctx: *KgCtx, g: *KgGemm) -> int {
+    let m = g->m; let n = g->n; let k = g->k;
+    if (m <= 0 || n <= 0) { return 0; }
+    if (g->a == null || g->b == null || g->c == null) { kg_set_error("kgpu: gemm needs buffers A, B and C"); return -1; }
+    let lda = g->lda != 0 ? g->lda : (g->ta != 0 ? m : k);
+    let ldb = g->ldb != 0 ? g->ldb : (g->tb != 0 ? k : n);
+    let ldc = g->ldc != 0 ? g->ldc : n;
+    let nb = g->batch < 1 ? 1 : g->batch;
+    // buffer size checks (elements)
+    let a_last = g->a_off + (nb - 1) * g->a_bs + (g->ta != 0 ? (k - 1) * lda + m : (m - 1) * lda + k);
+    let b_last = g->b_off + (nb - 1) * g->b_bs + (g->tb != 0 ? (n - 1) * ldb + k : (k - 1) * ldb + n);
+    let c_last = g->c_off + (nb - 1) * g->c_bs + (m - 1) * ldc + n;
+    if (k > 0 && (ops_check(g->a, a_last, "kgpu: gemm: A is too small") != 0 || ops_check(g->b, b_last, "kgpu: gemm: B is too small") != 0)) { return -1; }
+    if (ops_check(g->c, c_last, "kgpu: gemm: C is too small") != 0) { return -1; }
+    if (g->bias != null && ops_check(g->bias, n, "kgpu: gemm: bias is too small") != 0) { return -1; }
+    var kk = k; var beta = g->beta; var alpha = g->alpha;
+    if (k <= 0) { kk = 0; alpha = 0.0; }                       // C = beta * C + bias
+    let p = lin_prog_gemm(g->ta, g->tb, g->act, g->bias != null ? 1 : 0);
+    let a = kg_args();
+    kg_arg_buf(a, g->a); kg_arg_buf(a, g->b); kg_arg_buf(a, g->c); kg_arg_buf(a, g->bias != null ? g->bias : g->c);
+    kg_arg_u32(a, m); kg_arg_u32(a, n); kg_arg_u32(a, kk);
+    kg_arg_u32(a, g->ta != 0 ? 1 : lda); kg_arg_u32(a, g->ta != 0 ? lda : 1);
+    kg_arg_u32(a, g->tb != 0 ? 1 : ldb); kg_arg_u32(a, g->tb != 0 ? ldb : 1);
+    kg_arg_u32(a, ldc); kg_arg_f32(a, alpha); kg_arg_f32(a, beta);
+    kg_arg_u32(a, g->a_bs); kg_arg_u32(a, g->b_bs); kg_arg_u32(a, g->c_bs);
+    kg_arg_u32(a, g->a_off); kg_arg_u32(a, g->b_off); kg_arg_u32(a, g->c_off);
+    return kx_run(ctx, p, a, kg_cdiv(n, 64), kg_cdiv(m, 64), nb);
+}
+
+/// C[m x n] = alpha * op(A) * op(B) + beta * C   (row-major; ta / tb: the operand is stored transposed)
+fn kg_gemm_f32(ctx: *KgCtx, c: *KgBuf, a: *KgBuf, b: *KgBuf, m: int, n: int, k: int, ta: int, tb: int, alpha: float, beta: float) -> int {
+    var g: KgGemm; kg_gemm_init(&g);
+    g.m = m; g.n = n; g.k = k; g.a = a; g.b = b; g.c = c; g.ta = ta; g.tb = tb; g.alpha = alpha; g.beta = beta;
+    return kg_gemm(ctx, &g);
+}
+/// `batch` independent products C[i] = A[i] * B[i]; a_stride / b_stride 0 reuses one matrix for the whole batch
+fn kg_gemm_batched_f32(ctx: *KgCtx, c: *KgBuf, a: *KgBuf, b: *KgBuf, batch: int, m: int, n: int, k: int, ta: int, tb: int, a_stride: int, b_stride: int, alpha: float) -> int {
+    var g: KgGemm; kg_gemm_init(&g);
+    g.m = m; g.n = n; g.k = k; g.a = a; g.b = b; g.c = c; g.ta = ta; g.tb = tb; g.alpha = alpha;
+    g.batch = batch; g.a_bs = a_stride; g.b_bs = b_stride; g.c_bs = m * n;
+    return kg_gemm(ctx, &g);
+}
+/// y = act(x * W + bias): x [rows x in], W [in x out], bias [out] or null -- a dense layer
+fn kg_dense_f32(ctx: *KgCtx, y: *KgBuf, x: *KgBuf, w: *KgBuf, bias: *KgBuf, rows: int, in_n: int, out_n: int, act: int) -> int {
+    var g: KgGemm; kg_gemm_init(&g);
+    g.m = rows; g.n = out_n; g.k = in_n; g.a = x; g.b = w; g.c = y; g.bias = bias; g.act = act;
+    return kg_gemm(ctx, &g);
+}
+/// y = alpha * A * x + beta * y   (A is m x n row-major, or n x m when ta)
+fn kg_gemv_f32(ctx: *KgCtx, y: *KgBuf, a: *KgBuf, x: *KgBuf, m: int, n: int, ta: int, alpha: float, beta: float) -> int {
+    var g: KgGemm; kg_gemm_init(&g);
+    g.m = ta != 0 ? n : m; g.n = 1; g.k = ta != 0 ? m : n; g.a = a; g.b = x; g.c = y; g.ta = ta; g.alpha = alpha; g.beta = beta;
+    g.lda = n; g.ldb = 1; g.ldc = 1;
+    return kg_gemm(ctx, &g);
+}
+
+/// C[m x n] = A[m x k] * B[k x n], row-major.  Two kernels exist (the tiled GEMM and the simple 16 x 16 one); which is faster depends on the
+/// device and its OpenCL / Vulkan compiler, so the first large product on a context times both and the context remembers the winner
+/// (ctx->gemm_pick: 1 tiled, 2 basic; set it yourself to skip the measurement).  KGPU_GEMM=tiled|basic overrides.
+fn kg_matmul_f32(ctx: *KgCtx, c: *KgBuf, a: *KgBuf, b: *KgBuf, m: int, n: int, k: int) -> int {
+    if (ctx->gemm_pick == 0) {
+        let e = kg_getenv("KGPU_GEMM");
+        if (e != null && e[0] == 'b') { ctx->gemm_pick = 2; } else if (e != null && e[0] == 't') { ctx->gemm_pick = 1; }
+    }
+    if (ctx->gemm_pick == 0 && m * n * k >= 4194304) {
+        // measure on this very problem: one warm-up of each (compiles the kernels), then one timed run of each
+        var r = kg_gemm_f32(ctx, c, a, b, m, n, k, 0, 0, 1.0, 0.0);
+        if (r == 0) { r = kg_matmul_basic_f32(ctx, c, a, b, m, n, k); }
+        if (r != 0) { return r; }
+        let t0 = kg_timer(ctx);
+        kg_gemm_f32(ctx, c, a, b, m, n, k, 0, 0, 1.0, 0.0);
+        let dt = kg_timer_end(ctx, t0);
+        let t1 = kg_timer(ctx);
+        kg_matmul_basic_f32(ctx, c, a, b, m, n, k);
+        let db = kg_timer_end(ctx, t1);
+        ctx->gemm_pick = db < dt ? 2 : 1;
+        return 0;                                                  // c holds a correct result either way
+    }
+    if (ctx->gemm_pick == 2) { return kg_matmul_basic_f32(ctx, c, a, b, m, n, k); }
+    return kg_gemm_f32(ctx, c, a, b, m, n, k, 0, 0, 1.0, 0.0);
+}

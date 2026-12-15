@@ -1,0 +1,841 @@
+// kgpu -- command line tool for the kgpu library.   Author: Divyanshu Sinha (MIT License)
+//
+//   kcs tools/kgpu.kc -O1 -o kgpu       then       kgpu help
+//
+// Commands: info, doctor, env, selftest, fuzz, compare, bench, profile, dump, completion, version, help.
+// Options may appear before or after the command: -d/--device, -b/--backend, --json, --csv, -q, -v, --color, --quick ... (see `kgpu help`).
+// Exit codes: 0 success, 1 a check / run failed, 2 usage error.
+import "cli_checks.kc";
+
+#ifdef __WINDOWS__
+extern fn GetStdHandle(n: int) -> int from "kernel32.dll";
+extern fn GetConsoleMode(h: int, m: *int) -> int from "kernel32.dll";
+extern fn SetConsoleMode(h: int, m: int) -> int from "kernel32.dll";
+fn enable_vt() { var m: int[2]; let h = GetStdHandle(-11); if (GetConsoleMode(h, &m[0]) != 0) { SetConsoleMode(h, m[0] | 4); } }
+#else
+fn enable_vt() { }
+#endif
+
+// ================================================================== options
+struct Opt {
+    cmd: *u8, dev: *u8, backend: *u8, json: int, csv: int, quiet: int, verbose: int, color: int, quick: int,
+    reps: int, size: int, iters: int, seed: int, secs: float, suite: *u8, out: *u8, all: int, list: int, scene: *u8, obj: *u8, width: int, height: int, ssaa: int, frames: int, shadows: int,
+    npos: int, pos: int[8]
+}
+var O: Opt;
+
+fn eq(a: *u8, b: *u8) -> bool { return strcmp(a, b) == 0; }
+fn lower(c: int) -> int { return (c >= 65 && c <= 90) ? c + 32 : c; }
+fn has_ci(h: *u8, n: *u8) -> bool {
+    let hl = strlen(h); let nl = strlen(n);
+    if (nl == 0) { return true; }
+    for (i in 0..hl - nl + 1) {
+        var ok = true;
+        for (j in 0..nl) { if (lower(h[i + j] as int) != lower(n[j] as int)) { ok = false; break; } }
+        if (ok) { return true; }
+    }
+    return false;
+}
+fn is_number(s: *u8) -> bool {
+    if (s[0] == 0) { return false; }
+    var i = 0; while (s[i] != 0) { if (s[i] < 48 || s[i] > 57) { return false; } i++; } return true;
+}
+fn paint(code: *u8, t: *u8) -> *u8 {
+    if (O.color == 0) { return t; }
+    let s = kg_sb_new(); kg_sb_c(s, 27); kg_sb_c(s, '['); kg_sb_s(s, code); kg_sb_c(s, 'm'); kg_sb_s(s, t); kg_sb_c(s, 27); kg_sb_s(s, "[0m");
+    return kg_sb_str(s);
+}
+fn green(t: *u8) -> *u8 { return paint("32", t); }
+fn red(t: *u8) -> *u8 { return paint("31;1", t); }
+fn yellow(t: *u8) -> *u8 { return paint("33", t); }
+fn bold(t: *u8) -> *u8 { return paint("1", t); }
+fn dim(t: *u8) -> *u8 { return paint("2", t); }
+fn cat(a: *u8, b: *u8) -> *u8 { let s = kg_sb_new(); kg_sb_s(s, a); kg_sb_s(s, b); return kg_sb_str(s); }
+fn say(t: *u8) { if (O.quiet == 0) { println(t); } }
+
+/// fixed-point text with d decimals
+fn fx(x: float, d: int) -> *u8 {
+    let s = kg_sb_new();
+    if (x != x) { kg_sb_s(s, "nan"); return kg_sb_str(s); }
+    if (x > 1.0e15 || x < -1.0e15) { kg_sb_s(s, "inf"); return kg_sb_str(s); }
+    var v = x;
+    if (v < 0.0) { kg_sb_c(s, '-'); v = 0.0 - v; }
+    var scale = 1; for (i in 0..d) { scale = scale * 10; }
+    let r = (v * scale as float + 0.5) as int;
+    kg_sb_i(s, r / scale);
+    if (d > 0) {
+        kg_sb_c(s, '.');
+        let frac = r % scale;
+        var div = scale / 10;
+        while (div > 0) { kg_sb_i(s, (frac / div) % 10); div = div / 10; }
+    }
+    return kg_sb_str(s);
+}
+fn padr(t: *u8, w: int) -> *u8 { let s = kg_sb_new(); kg_sb_s(s, t); for (i in strlen(t)..w) { kg_sb_c(s, ' '); } return kg_sb_str(s); }
+fn padl(t: *u8, w: int) -> *u8 { let s = kg_sb_new(); for (i in strlen(t)..w) { kg_sb_c(s, ' '); } kg_sb_s(s, t); return kg_sb_str(s); }
+
+// ---- JSON output
+fn jq(s: *KgSb, t: *u8) {
+    kg_sb_c(s, '"');
+    var i = 0;
+    while (t[i] != 0) {
+        let c = t[i] as int;
+        if (c == 34 || c == 92) { kg_sb_c(s, 92); kg_sb_c(s, c); }
+        else if (c == 10) { kg_sb_s(s, "\\n"); } else if (c < 32) { kg_sb_c(s, ' '); } else { kg_sb_c(s, c); }
+        i++;
+    }
+    kg_sb_c(s, '"');
+}
+fn jf(s: *KgSb, x: float) { if (x != x || x > 1.0e300 || x < -1.0e300) { kg_sb_s(s, "null"); } else { kg_sb_s(s, fx(x, 6)); } }
+fn jkey(s: *KgSb, k: *u8) { jq(s, k); kg_sb_c(s, ':'); }
+
+fn parse(argc: int, argv: **u8) -> int {
+    memset(&O as *u8, 0, sizeof(Opt));
+    O.reps = 0; O.iters = 0; O.seed = 1;
+    var i = 1;
+    while (i < argc) {
+        let raw = argv[i];
+        if (raw[0] != '-' || raw[1] == 0) {
+            if (O.cmd == null) { O.cmd = raw; } else if (O.npos < 8) { O.pos[O.npos] = raw as int; O.npos++; }
+            i++; continue;
+        }
+        var key = strdup(raw); var val: *u8 = null;
+        var k = 0; while (key[k] != 0) { if (key[k] == '=') { key[k] = 0; val = key + k + 1; break; } k++; }
+        let takes = eq(key, "-d") || eq(key, "--device") || eq(key, "-b") || eq(key, "--backend") || eq(key, "--reps") || eq(key, "--size") || eq(key, "-n") || eq(key, "--iters")
+            || eq(key, "--seed") || eq(key, "--secs") || eq(key, "--scene") || eq(key, "--obj") || eq(key, "-W") || eq(key, "--width") || eq(key, "-H") || eq(key, "--height") || eq(key, "--ssaa") || eq(key, "--frames") || eq(key, "--suite") || eq(key, "--only") || eq(key, "-o") || eq(key, "--out");
+        if (takes && val == null) {
+            if (i + 1 >= argc) { println(f"error: option {key} needs a value"); return 2; }
+            i++; val = argv[i];
+        }
+        if (eq(key, "-d") || eq(key, "--device")) { O.dev = val; }
+        else if (eq(key, "-b") || eq(key, "--backend")) { O.backend = val; }
+        else if (eq(key, "--json")) { O.json = 1; } else if (eq(key, "--csv")) { O.csv = 1; }
+        else if (eq(key, "-q") || eq(key, "--quiet")) { O.quiet = 1; } else if (eq(key, "-v") || eq(key, "--verbose")) { O.verbose = 1; }
+        else if (eq(key, "--color")) { O.color = 1; } else if (eq(key, "--no-color")) { O.color = 0; }
+        else if (eq(key, "--quick")) { O.quick = 1; } else if (eq(key, "--all")) { O.all = 1; } else if (eq(key, "--list")) { O.list = 1; }
+        else if (eq(key, "--reps")) { O.reps = atoi(val); } else if (eq(key, "--size")) { O.size = atoi(val); }
+        else if (eq(key, "-n") || eq(key, "--iters")) { O.iters = atoi(val); } else if (eq(key, "--seed")) { O.seed = atoi(val); }
+        else if (eq(key, "--secs")) { O.secs = atoi(val) as float; }
+        else if (eq(key, "--suite") || eq(key, "--only")) { O.suite = val; } else if (eq(key, "-o") || eq(key, "--out")) { O.out = val; }
+        else if (eq(key, "--scene")) { O.scene = val; } else if (eq(key, "--obj")) { O.obj = val; } else if (eq(key, "-W") || eq(key, "--width")) { O.width = atoi(val); } else if (eq(key, "-H") || eq(key, "--height")) { O.height = atoi(val); }
+        else if (eq(key, "--ssaa")) { O.ssaa = atoi(val); } else if (eq(key, "--frames")) { O.frames = atoi(val); } else if (eq(key, "--shadows")) { O.shadows = 1; }
+        else if (eq(key, "-h") || eq(key, "--help")) { O.cmd = "help"; }
+        else if (eq(key, "--version")) { O.cmd = "version"; }
+        else { println(f"error: unknown option '{key}' (see `kgpu help`)"); return 2; }
+        i++;
+    }
+    if (O.cmd == null) { O.cmd = "help"; }
+    if (kg_getenv("NO_COLOR") != null && kg_getenv("NO_COLOR")[0] != 0) { O.color = 0; }
+    if (O.color != 0) { enable_vt(); }
+    return 0;
+}
+
+/// the device indices chosen by -d (an index or part of a name) and -b (backend name); all devices when neither is given
+fn select_devices(out: *int) -> int {
+    var n = 0;
+    for (i in 0..kg_device_count()) {
+        let d = kg_device(i);
+        if (O.backend != null && !has_ci(kg_backend_name(d->backend), O.backend)) { continue; }
+        if (O.dev != null) {
+            if (is_number(O.dev)) { if (atoi(O.dev) != i) { continue; } }
+            else if (!has_ci(kg_device_name(i), O.dev) && !has_ci(kg_backend_name(d->backend), O.dev)) { continue; }
+        }
+        out[n] = i; n++;
+    }
+    return n;
+}
+fn no_device() -> int {
+    println(red("error: no device matches"), O.dev != null ? O.dev : "", O.backend != null ? O.backend : "");
+    println("run `kgpu info` to list the devices");
+    return 2;
+}
+fn dev_title(i: int) -> *u8 { let s = kg_sb_new(); kg_sb_c(s, '['); kg_sb_i(s, i); kg_sb_s(s, "] "); kg_sb_s(s, kg_describe_dev(i)); return kg_sb_str(s); }
+fn kg_describe_dev(i: int) -> *u8 {
+    let d = kg_device(i);
+    let s = kg_sb_new(); kg_sb_s(s, kg_backend_name(d->backend)); kg_sb_s(s, ": "); kg_sb_s(s, kg_device_name(i));
+    kg_sb_s(s, " ("); kg_sb_s(s, kg_kind_name(d->kind)); kg_sb_c(s, ')');
+    return kg_sb_str(s);
+}
+fn in_list(list: *u8, name: *u8) -> bool {          // comma separated filter; null = everything
+    if (list == null) { return true; }
+    var start = 0; let n = strlen(list);
+    for (i in 0..n + 1) {
+        if (i == n || list[i] == ',') {
+            let l = i - start;
+            if (l > 0 && l <= strlen(name)) { var ok = true; for (j in 0..l) { if (lower(list[start + j] as int) != lower(name[j] as int)) { ok = false; break; } } if (ok && l == strlen(name)) { return true; } }
+            start = i + 1;
+        }
+    }
+    return false;
+}
+
+// ================================================================== help
+fn help_overview() -> int {
+    println(cat(bold(f"kgpu {KGPU_VERSION}"), " - GPU compute for KingCobra: Vulkan, CUDA, OpenCL, Metal and a CPU reference device"));
+    println("");
+    println("usage: kgpu <command> [options]");
+    println("");
+    println("  info [-v]               list the devices with their limits (-v: open each one and time a launch and a kernel build)");
+    println("  doctor                  diagnose the installation: driver libraries, every device, a smoke test, hints");
+    println("  env                     show the environment variables kgpu reads and the settings in effect");
+    println("  selftest [--quick]      13 correctness checks on each device against host results; exit code 1 on failure");
+    println("  fuzz [-n N|--secs S]    random shapes and sizes for GEMM, sort, scan, compaction and reductions against the host");
+    println("  compare                 run one workload on each device and on the CPU reference; report the numeric differences");
+    println("  bench [--suite LIST]    throughput: mem, launch, gemm, sort, scan, fft, nn   (--size N, --reps N, --csv, --json)");
+    println("  profile                 per-kernel timing of a typical workload");
+    println("  render [--scene S]      render a 3D scene with the kgpu graphics engine to PNG / PPM / BMP (showcase | spheres | cornell, or --obj file.obj)");
+    println("  dump <kernel> <fmt>     show or write generated code (ir | opencl | msl | spirv | info); dump --list lists the kernels");
+    println("  completion <shell>      print a completion script (bash | zsh | powershell)");
+    println("  version                 print the version");
+    println("  help [command]          this text, or details about one command");
+    println("");
+    println("global options:");
+    println("  -d, --device X          a device index or part of its name (case-insensitive), e.g. -d 1, -d intel, -d llvmpipe");
+    println("  -b, --backend X         cpu | vulkan | opencl | metal | cuda | d3d12");
+    println("      --json | --csv      machine readable output (where the command supports it)");
+    println("  -q, --quiet             print only problems and the final verdict      -v, --verbose   more detail");
+    println("      --color             ANSI colours (also set by nothing else; NO_COLOR always wins)");
+    println("");
+    println("exit codes: 0 success, 1 a check or run failed, 2 usage error");
+    return 0;
+}
+fn help_cmd(c: *u8) -> int {
+    if (eq(c, "info")) { println("kgpu info [-v] [-d X] [-b X] [--json]\n  Lists devices: backend, kind, score, work-group limits, shared memory, memory, compute units, subgroup size.\n  -v opens each device and measures: open time, the first kernel build (GEMM), and a kernel launch round trip."); }
+    else if (eq(c, "doctor")) { println("kgpu doctor\n  Checks that the Vulkan and OpenCL driver libraries can be loaded, opens every device, runs a smoke test on it,\n  and prints hints when something is missing (for example when only the CPU reference device is available)."); }
+    else if (eq(c, "env")) { println("kgpu env\n  KGPU_BACKEND=cpu|vulkan|opencl|metal|cuda   preferred backend for kg_open_best\n  KGPU_DEVICE=N                          device index for kg_open_best\n  KGPU_GEMM=tiled|basic                  force the matmul kernel (default: measured per device)\n  KGPU_D3D12_EMU=1                       add a Direct3D 12 device emulated on the CPU interpreter (a test aid)\n  KGPU_CUDA_EMU=1                        add a CUDA device that interprets the generated PTX (a test aid; never the default device)\n  KGPU_PROFILE=1                         time every launch (kg_profile_report)\n  KGPU_VERBOSE=1                         driver messages\n  NO_COLOR                               disable colours"); }
+    else if (eq(c, "selftest")) { println(cat(cat("kgpu selftest [--quick] [--only a,b,c] [-d X] [--json]\n  Checks: ", "buffers elementwise reductions scan gemm sort compaction random fft nn tensor atomics allops"), "\n  --quick uses smaller sizes. Each check compares device results with a host computation.\n  Exit code 1 if any check fails.")); }
+    else if (eq(c, "fuzz")) { println("kgpu fuzz [-n N] [--secs S] [--seed S] [-d X]\n  Random GEMM (transposes, batch, bias, activation, alpha/beta), sort, scan, compaction and axis-reduction cases.\n  A failing case prints its parameters and the seed: `kgpu fuzz -d X --seed S -n 1` replays iteration S."); }
+    else if (eq(c, "compare")) { println("kgpu compare [-d X]\n  Runs the same inputs on each device and on the CPU reference device and reports the maximum relative difference per operation.\n  Differences of a few 1e-6 are normal for transcendental functions; the verdict uses a tolerance of 1e-3.\n  compare finds driver / backend differences. It cannot find a bug that every backend shares (the reference runs the same kernels):\n  use `selftest` and `fuzz` for that, they compare with host arithmetic."); }
+    else if (eq(c, "bench")) { println("kgpu bench [--suite mem,launch,gemm,sort,scan,fft,nn] [--size N] [--reps N] [--quick] [-d X] [--csv|--json]\n  --size sets the main problem size of a suite (GEMM: matrix edge; sort/scan/fft/mem: elements). --reps overrides repetitions."); }
+    else if (eq(c, "render")) { println("kgpu render [--scene showcase|spheres|cornell] [--obj file.obj] [-W 640] [-H 360] [--ssaa 2] [--shadows] [--frames N] [-o out.png] [-d X]\n  Renders with the graphics engine (src/gfx.kc) on the chosen device: vertex transform, rasterisation into depth and visibility buffers,\n  deferred Blinn-Phong shading with point and directional lights, textures, optional hard shadows, supersampling.\n  -o picks the file and format by extension (.png .ppm .bmp); with --frames N an orbiting camera writes out_0000.png, out_0001.png, ...\n  The picture is the same on every backend (compare images from -b cpu and -b vulkan)."); }
+    else if (eq(c, "profile")) { println("kgpu profile [-d X]\n  Runs GEMM, layer norm, softmax, sort, scan and FFT once to compile them, then again with the profiler on and prints a per-kernel table."); }
+    else if (eq(c, "dump")) { println("kgpu dump <kernel> <ir|opencl|msl|ptx|hlsl|spirv|info> [-o file]\n  kgpu dump --list           the kernels that can be dumped\n  kgpu dump --all -o prefix  write every kernel as prefix_<name>.{ir,cl,metal,spv,ptx,hlsl}\n  spirv is binary and needs -o; info prints the kernel's signature and size."); }
+    else if (eq(c, "completion")) { println("kgpu completion bash|zsh|powershell\n  bash:        kgpu completion bash > ~/.kgpu-completion.sh; echo 'source ~/.kgpu-completion.sh' >> ~/.bashrc\n  powershell:  kgpu completion powershell | Out-String | Invoke-Expression   (add to $PROFILE to keep)"); }
+    else { println(f"no help for '{c}'"); return 2; }
+    return 0;
+}
+
+// ================================================================== info / env / doctor
+fn cmd_info() -> int {
+    var sel: int[32]; let n = select_devices(&sel[0]);
+    if (n == 0) { return no_device(); }
+    let best = kg_best_device(0);
+    if (O.json != 0) {
+        let s = kg_sb_new();
+        kg_sb_s(s, "{"); jkey(s, "version"); jq(s, KGPU_VERSION); kg_sb_c(s, ','); jkey(s, "os"); jq(s, kg_os_name()); kg_sb_c(s, ',');
+        jkey(s, "default_device"); kg_sb_i(s, best); kg_sb_c(s, ','); jkey(s, "devices"); kg_sb_c(s, '[');
+        for (q in 0..n) {
+            let i = sel[q]; let d = kg_device(i);
+            if (q > 0) { kg_sb_c(s, ','); }
+            kg_sb_c(s, '{'); jkey(s, "index"); kg_sb_i(s, i); kg_sb_c(s, ','); jkey(s, "name"); jq(s, kg_device_name(i)); kg_sb_c(s, ',');
+            jkey(s, "backend"); jq(s, kg_backend_name(d->backend)); kg_sb_c(s, ','); jkey(s, "kind"); jq(s, kg_kind_name(d->kind)); kg_sb_c(s, ',');
+            jkey(s, "score"); kg_sb_i(s, d->score); kg_sb_c(s, ','); jkey(s, "max_invocations"); kg_sb_i(s, d->max_invocations); kg_sb_c(s, ',');
+            jkey(s, "max_size"); kg_sb_c(s, '['); kg_sb_i(s, d->max_size[0]); kg_sb_c(s, ','); kg_sb_i(s, d->max_size[1]); kg_sb_c(s, ','); kg_sb_i(s, d->max_size[2]); kg_sb_s(s, "],");
+            jkey(s, "shared_bytes"); kg_sb_i(s, d->shared_bytes); kg_sb_c(s, ','); jkey(s, "memory_bytes"); kg_sb_i(s, d->mem_bytes); kg_sb_c(s, ',');
+            jkey(s, "compute_units"); kg_sb_i(s, d->units); kg_sb_c(s, ','); jkey(s, "subgroup"); kg_sb_i(s, d->subgroup); kg_sb_c(s, '}');
+        }
+        kg_sb_s(s, "]}");
+        println(kg_sb_str(s));
+        return 0;
+    }
+    println(cat(bold(f"kgpu {KGPU_VERSION}"), f" on {kg_os_name()} - {kg_device_count()} device(s)"));
+    for (q in 0..n) {
+        let i = sel[q]; let d = kg_device(i);
+        println("");
+        println(cat(bold(f"[{i}] {kg_device_name(i)}"), (i == best ? green("   (default)") : "")));
+        println(f"    backend       {kg_backend_name(d->backend)}   kind {kg_kind_name(d->kind)}   score {d->score}");
+        println(f"    work-group    up to {d->max_invocations} invocations (max {d->max_size[0]} x {d->max_size[1]} x {d->max_size[2]}), shared memory {d->shared_bytes / 1024} KiB");
+        if (d->mem_bytes > 0) { println(f"    memory        {d->mem_bytes / 1048576} MiB"); }
+        if (d->units > 0) { println(f"    compute units {d->units}"); }
+        if (d->subgroup > 0) { println(f"    subgroup size {d->subgroup}"); }
+        if (O.verbose != 0) {
+            let t0 = kg_now(); let ctx = kg_open(i);
+            if (ctx == null) { println(cat(red("    cannot open: "), kg_error())); continue; }
+            let topen = kg_now() - t0;
+            let t1 = kg_now(); let k = kg_kernel(ctx, lin_prog_gemm(0, 0, ACT_NONE, 0)); let tbuild = kg_now() - t1;
+            let b = kg_buffer(ctx, 1024); kg_fill_f32(ctx, b, 256, 1.0); kg_sync(ctx);
+            let t2 = kg_now(); for (r in 0..50) { kg_fill_f32(ctx, b, 256, 1.0); kg_sync(ctx); } let rt = (kg_now() - t2) / 50.0;
+            println(f"    open          {fx(topen * 1000.0, 1)} ms    first GEMM kernel build {k != null ? fx(tbuild * 1000.0, 1) : "failed"} ms    launch+sync round trip {fx(rt * 1.0e6, 0)} us");
+            kg_close(ctx);
+        }
+    }
+    println("");
+    println(f"default device: [{best}] {kg_device_name(best)}   (override with KGPU_BACKEND or KGPU_DEVICE; see `kgpu env`)");
+    return 0;
+}
+fn env_line(name: *u8, what: *u8) {
+    let v = kg_getenv(name);
+    println(cat(cat(padr(name, 16), (v != null && v[0] != 0 ? green(padr(v, 12)) : dim(padr("(not set)", 12)))), what));
+}
+fn cmd_env() -> int {
+    println(cat(bold(f"kgpu {KGPU_VERSION}"), f" on {kg_os_name()}"));
+    env_line("KGPU_BACKEND", "preferred backend: cpu | vulkan | opencl | metal | cuda | d3d12");
+    env_line("KGPU_DEVICE", "device index used by kg_open_best");
+    env_line("KGPU_GEMM", "tiled | basic: force the matmul kernel");
+    env_line("KGPU_D3D12_EMU", "1: add a Direct3D 12 device emulated on the CPU interpreter (tests the D3D12 backend without Windows)");
+    env_line("KGPU_CUDA_EMU", "1: add a CUDA device that interprets the generated PTX (tests the CUDA path without an NVIDIA GPU)");
+    env_line("KGPU_PROFILE", "1: time every launch");
+    env_line("KGPU_VERBOSE", "1: driver messages");
+    env_line("NO_COLOR", "disable colours in this tool");
+    let best = kg_best_device(0);
+    println(f"effective default device: [{best}] {kg_device_name(best)}");
+    return 0;
+}
+fn cmd_doctor() -> int {
+    var warn = 0; var fail = 0;
+    println(cat(bold(f"kgpu {KGPU_VERSION} doctor"), f" - {kg_os_name()}"));
+    let vk = vk_load(); let cl = cl_load();
+    println(cat(cat(cat("  ", (vk ? green("ok   ") : yellow("--   "))), "Vulkan loader "), (vk ? "found" : "not found")));
+    println(cat(cat(cat("  ", (cl ? green("ok   ") : yellow("--   "))), "OpenCL loader "), (cl ? "found" : "not found")));
+    let dxl = dx_load();
+    println(cat(cat(cat("  ", (dxl ? green("ok   ") : yellow("--   "))), "Direct3D 12 "), (dxl ? (dx_emu != 0 ? "emulated (KGPU_D3D12_EMU)" : "runtime found") : "not available (Windows 10+ only)")));
+    let cu = cu_load();
+    println(cat(cat(cat("  ", (cu ? green("ok   ") : yellow("--   "))), "CUDA driver "), (cu ? (cu_emu != 0 ? "emulated (KGPU_CUDA_EMU)" : "found") : "not found (an NVIDIA GPU driver provides libcuda.so.1 / nvcuda.dll)")));
+    var counts: int[8]; var gpu = 0;
+    let n = kg_device_count();
+    for (i in 0..n) { let d = kg_device(i); counts[d->backend]++; if (d->kind != KG_DEV_CPU && d->backend != KG_BE_CPU) { gpu++; } }
+    println(f"  devices: {n} (cpu reference {counts[KG_BE_CPU]}, vulkan {counts[KG_BE_VULKAN]}, opencl {counts[KG_BE_OPENCL]}, metal {counts[KG_BE_METAL]}, cuda {counts[KG_BE_CUDA]}, d3d12 {counts[KG_BE_D3D12]})");
+    var sel: int[32]; let m = select_devices(&sel[0]);
+    for (q in 0..m) {
+        let i = sel[q];
+        let ctx = kg_open(i);
+        if (ctx == null) { println(cat(cat("  ", red("FAIL ")), f"[{i}] {kg_device_name(i)}: cannot open: {kg_error()}")); fail++; continue; }
+        var bad = 0;
+        for (id in 0..4) { bad += ck_run(id, ctx, 1); }
+        let e = kg_error();
+        if (bad == 0) { println(cat(cat("  ", green("ok   ")), f"[{i}] {kg_device_name(i)} ({kg_backend_name(kg_device(i)->backend)}): opens, runs buffers/elementwise/reductions/scan")); }
+        else { println(cat(cat("  ", red("FAIL ")), f"[{i}] {kg_device_name(i)}: {bad} wrong results in the smoke test {e}")); fail++; }
+        kg_close(ctx);
+    }
+    println("");
+    if (gpu == 0) {
+        println(yellow("hint: no GPU was found; only CPU-type devices are available (the reference interpreter, and any software Vulkan / OpenCL renderer). Everything runs, but slowly."));
+        if (!vk && !cl && !cu) { println("      Install your GPU vendor's driver: it provides the Vulkan (vulkan-1.dll / libvulkan.so), OpenCL (OpenCL.dll / libOpenCL.so) and, for NVIDIA, CUDA (nvcuda.dll / libcuda.so.1) libraries kgpu loads at run time."); }
+        else { println("      The driver libraries load, but no GPU is exposed through them: check the GPU driver installation (on Linux an ICD file for Vulkan or OpenCL must be present for your GPU)."); }
+        warn++;
+    }
+    if (dx_emu != 0) { println(yellow("note: KGPU_D3D12_EMU is set: the Direct3D 12 device is an emulation that runs the kernels on the CPU interpreter (a test aid).")); warn++; }
+    if (cu_emu != 0) { println(yellow("note: KGPU_CUDA_EMU is set: the CUDA device is an interpreter running the generated PTX (a test aid), not a GPU.")); warn++; }
+    if (cu && cu_emu == 0 && counts[KG_BE_CUDA] == 0) { println(yellow("note: the CUDA driver library loads but exposes no device (no NVIDIA GPU, or its driver is not running).")); warn++; }
+    if (kg_getenv("KGPU_GEMM") != null) { println(yellow("note: KGPU_GEMM is set, so the matmul kernel is not chosen by measurement.")); warn++; }
+    if (kg_getenv("KGPU_PROFILE") != null) { println(yellow("note: KGPU_PROFILE is set: every launch waits for the device (slow).")); warn++; }
+    println(fail == 0 ? green(f"doctor: no problems found ({warn} note(s))") : red(f"doctor: {fail} problem(s)"));
+    return fail == 0 ? 0 : 1;
+}
+
+// ================================================================== selftest
+fn cmd_selftest() -> int {
+    var sel: int[32]; let n = select_devices(&sel[0]);
+    if (n == 0) { return no_device(); }
+    var failed = 0; var total = 0;
+    let js = kg_sb_new(); kg_sb_s(js, "{\"results\":[");
+    var first = true;
+    for (q in 0..n) {
+        let i = sel[q];
+        let ctx = kg_open(i);
+        if (O.json == 0) { println(bold(dev_title(i))); }
+        if (ctx == null) { failed++; if (O.json == 0) { println(cat(cat("    ", red("cannot open: ")), kg_error())); } continue; }
+        var dfail = 0;
+        for (id in 0..CK_COUNT) {
+            if (!in_list(O.suite, ck_name(id))) { continue; }
+            let t0 = kg_now();
+            let bad = ck_run(id, ctx, O.quick);
+            let ms = (kg_now() - t0) * 1000.0;
+            total++;
+            if (bad != 0) { failed++; dfail++; }
+            if (O.json != 0) {
+                if (!first) { kg_sb_c(js, ','); } first = false;
+                kg_sb_c(js, '{'); jkey(js, "device"); kg_sb_i(js, i); kg_sb_c(js, ','); jkey(js, "check"); jq(js, ck_name(id)); kg_sb_c(js, ',');
+                jkey(js, "wrong"); kg_sb_i(js, bad); kg_sb_c(js, ','); jkey(js, "ms"); jf(js, ms); kg_sb_c(js, '}');
+            } else if (bad != 0 || O.quiet == 0) {
+                let verdict = bad == 0 ? green("ok  ") : red("FAIL");
+                println(cat(cat(cat(cat(cat(cat("    ", verdict), " "), padr(ck_name(id), 12)), padl(fx(ms, 1), 9)), " ms   "), (bad == 0 ? dim(ck_what(id)) : f"{bad} wrong result(s) {kg_error()}")));
+            }
+        }
+        if (ck_is_cpu(ctx) && ctx->oob != 0) { failed++; if (O.json == 0) { println(cat(cat("    ", red("FAIL")), f" the CPU validator saw {ctx->oob} out-of-range access(es)")); } }
+        kg_close(ctx);
+    }
+    if (O.json != 0) { kg_sb_s(js, "],"); jkey(js, "failed"); kg_sb_i(js, failed); kg_sb_c(js, '}'); println(kg_sb_str(js)); }
+    else { println(""); println(failed == 0 ? green(f"all {total} checks passed on {n} device(s)") : red(f"{failed} of {total} check(s) failed")); }
+    return failed == 0 ? 0 : 1;
+}
+
+// ================================================================== fuzz
+fn cmd_fuzz() -> int {
+    var sel: int[32]; let n = select_devices(&sel[0]);
+    if (n == 0) { return no_device(); }
+    var failures = 0; var runs = 0;
+    for (q in 0..n) {
+        let i = sel[q];
+        let ctx = kg_open(i);
+        println(bold(dev_title(i)));
+        if (ctx == null) { failures++; println(cat(cat("    ", red("cannot open: ")), kg_error())); continue; }
+        let cpu = ck_is_cpu(ctx);
+        let lim = cpu ? 40 : 90;
+        let t0 = kg_now();
+        var it = 0; var dfail = 0;
+        while (dfail < 10) {
+            if (O.secs > 0.0) { if (kg_now() - t0 >= O.secs) { break; } } else { if (it >= (O.iters > 0 ? O.iters : (O.quick != 0 ? 14 : 70))) { break; } }
+            let seed = O.seed + it;
+            ck_seed(seed);
+            let kind = (seed % 5 + 5) % 5;
+            var bad = 0; var desc: *u8 = "";
+            kg_set_error("");
+            if (kind == 0) {
+                let m = 1 + ck_rand() % lim; let nn = 1 + ck_rand() % lim; let k = ck_rand() % (lim - 5); let ta = ck_rand() % 2; let tb = ck_rand() % 2;
+                let batch = 1 + ck_rand() % 3; let bias = ck_rand() % 2; let act = ck_rand() % 3;
+                let alpha = ck_rand() % 3 == 0 ? 0.5 : 1.0; let beta = ck_rand() % 3 == 0 ? 0.5 : 0.0;
+                desc = f"gemm m={m} n={nn} k={k} ta={ta} tb={tb} batch={batch} bias={bias} act={act} alpha={alpha} beta={beta}";
+                bad = ck_gemm_case(ctx, m, nn, k, ta, tb, batch, bias, act, alpha, beta);
+            } else if (kind == 1) {
+                let sn = 1 + ck_rand() % (cpu ? 1500 : 12000); let sk = ck_rand() % 5;
+                desc = f"sort n={sn} kind={sk} (0 f32, 1 i32, 2 u32, 3 pairs, 4 argsort)"; bad = ck_sort_case(ctx, sn, sk);
+            } else if (kind == 2) {
+                let sn = 1 + ck_rand() % (cpu ? 3000 : 70000); let ex = ck_rand() % 2;
+                desc = f"scan n={sn} exclusive={ex}"; bad = ck_scan_case(ctx, sn, ex);
+            } else if (kind == 3) {
+                let sn = 1 + ck_rand() % 3000; desc = f"compact n={sn}"; bad = ck_compact_case(ctx, sn);
+            } else {
+                let o = 1 + ck_rand() % 5; let r = 1 + ck_rand() % 400; let inn = 1 + ck_rand() % 6;
+                desc = f"reduce_axis outer={o} r={r} inner={inn}"; bad = ck_reduce_axis_case(ctx, o, r, inn);
+            }
+            runs++; it++;
+            if (bad != 0) {
+                failures++; dfail++;
+                println(cat(cat(cat("    ", red("FAIL ")), desc), f"   {bad} wrong  {kg_error()}"));
+                println(cat("         replay: ", dim(f"kgpu fuzz -d {i} --seed {seed} -n 1")));
+            } else if (O.verbose != 0) { println(cat("    ok   ", desc)); }
+        }
+        println(cat(cat("    ", (dfail == 0 ? green(f"{it} cases passed") : red(f"{dfail} case(s) failed in {it}"))), f"  ({fx(kg_now() - t0, 1)} s)"));
+        kg_close(ctx);
+    }
+    println("");
+    println(failures == 0 ? green(f"fuzz: {runs} cases, no differences from the host") : red(f"fuzz: {failures} failing case(s) out of {runs}"));
+    return failures == 0 ? 0 : 1;
+}
+
+// ================================================================== compare (device vs the CPU reference)
+fn maxrel(a: *f32, b: *f32, n: int) -> float {
+    var w = 0.0;
+    for (i in 0..n) {
+        var d = a[i] - b[i]; if (d < 0.0) { d = 0.0 - d; }
+        var m = b[i] < 0.0 ? 0.0 - b[i] : b[i]; if (m < 1.0) { m = 1.0; }
+        if (d / m > w) { w = d / m; } if (a[i] != a[i] || b[i] != b[i]) { w = 1.0e9; }
+    }
+    return w;
+}
+/// run workload `w` on ctx and return its output as host floats (count in *cnt)
+fn cmp_work(w: int, ctx: *KgCtx, cnt: *int) -> *f32 {
+    ck_seed(500 + w);
+    var out: *KgBuf = null; var n = 0;
+    if (w == 0) {                                          // gemm with bias + gelu
+        let m = 48; let nn = 40; let k = 36; let a = ck_up(ctx, ck_hf(m * k), m * k); let b = ck_up(ctx, ck_hf(k * nn), k * nn); let bias = ck_up(ctx, ck_hf(nn), nn);
+        out = kg_buffer(ctx, m * nn * 4); kg_dense_f32(ctx, out, a, b, bias, m, k, nn, ACT_GELU); n = m * nn;
+    } else if (w == 1) {                                   // softmax rows
+        let r = 20; let c = 130; let a = ck_up(ctx, ck_hf(r * c), r * c); out = kg_buffer(ctx, r * c * 4); kg_softmax_f32(ctx, out, a, r, c); n = r * c;
+    } else if (w == 2) {                                   // layernorm
+        let r = 12; let c = 300; let a = ck_up(ctx, ck_hf(r * c), r * c); out = kg_buffer(ctx, r * c * 4); kg_layernorm_f32(ctx, out, a, null, null, r, c, 1e-5); n = r * c;
+    } else if (w == 3) {                                   // inclusive scan
+        n = 3000; let a = ck_up(ctx, ck_hf(n), n); out = kg_buffer(ctx, n * 4); kg_scan_f32(ctx, out, a, n);
+    } else if (w == 4) {                                   // fft
+        let len = 128; let a = ck_up(ctx, ck_hf(len * 2 * 2), len * 2 * 2); out = kg_buffer(ctx, len * 2 * 2 * 4); kg_fft_f32(ctx, out, a, len, 2, 0); n = len * 4;
+    } else if (w == 5) {                                   // convolution
+        let x = ck_up(ctx, ck_hf(2 * 3 * 10 * 10), 600); let wt = ck_up(ctx, ck_hf(4 * 3 * 9), 108);
+        let oh = kg_conv_out_size(10, 3, 1, 1); out = kg_buffer(ctx, 2 * 4 * oh * oh * 4); kg_conv2d_f32(ctx, out, x, wt, null, 2, 3, 10, 10, 4, 3, 3, 1, 1, ACT_NONE); n = 2 * 4 * oh * oh;
+    } else if (w == 6) {                                   // causal attention
+        let q = ck_up(ctx, ck_hf(2 * 12 * 8), 192); let k = ck_up(ctx, ck_hf(2 * 12 * 8), 192); let v = ck_up(ctx, ck_hf(2 * 12 * 8), 192);
+        out = kg_buffer(ctx, 192 * 4); kg_attention_f32(ctx, out, q, k, v, 2, 12, 12, 8, 0.35, 1); n = 192;
+    } else if (w == 7) {                                   // sort
+        n = 2000; let a = ck_up(ctx, ck_hf(n), n); kg_sort_f32(ctx, a, n); out = a;
+    } else {                                               // normal random numbers
+        n = 2048; out = kg_buffer(ctx, n * 4); kg_rand_normal_f32(ctx, out, n, 9, 0.0, 1.0);
+    }
+    *cnt = n;
+    return ck_down(out, n);
+}
+fn cmp_name(w: int) -> *u8 {
+    return match (w) { 0 => "dense (gemm+bias+gelu)", 1 => "softmax", 2 => "layernorm", 3 => "scan (f32)", 4 => "fft (batch 2)", 5 => "conv2d", 6 => "causal attention", 7 => "sort", _ => "normal random" };
+}
+fn cmd_compare() -> int {
+    var sel: int[32]; let n = select_devices(&sel[0]);
+    if (n == 0) { return no_device(); }
+    let ref = kg_open_cpu();
+    var refs: int[9]; var cnts: int[9];
+    for (w in 0..9) { refs[w] = cmp_work(w, ref, &cnts[w]) as int; }
+    var bad = 0;
+    let js = kg_sb_new(); kg_sb_s(js, "["); var first = true;
+    for (q in 0..n) {
+        let i = sel[q];
+        if (kg_device(i)->backend == KG_BE_CPU) { continue; }
+        let ctx = kg_open(i);
+        if (O.json == 0) { println(cat(bold(dev_title(i)), "  vs the CPU reference")); }
+        if (ctx == null) { bad++; println(cat(cat("    ", red("cannot open: ")), kg_error())); continue; }
+        for (w in 0..9) {
+            var cn = 0; let got = cmp_work(w, ctx, &cn);
+            let e = maxrel(got, refs[w] as *f32, cnts[w]);
+            let ok = e < 1.0e-3 && cn == cnts[w];
+            if (!ok) { bad++; }
+            if (O.json != 0) {
+                if (!first) { kg_sb_c(js, ','); } first = false;
+                kg_sb_c(js, '{'); jkey(js, "device"); kg_sb_i(js, i); kg_sb_c(js, ','); jkey(js, "op"); jq(js, cmp_name(w)); kg_sb_c(js, ','); jkey(js, "max_rel_diff"); jf(js, e); kg_sb_c(js, '}');
+            } else { println(cat(cat(cat(cat(cat("    ", (ok ? green("ok  ") : red("FAIL"))), " "), padr(cmp_name(w), 24)), "max relative difference "), (e > 1.0e6 ? "NaN" : f"{e}"))); }
+        }
+        kg_close(ctx);
+    }
+    if (O.json != 0) { kg_sb_c(js, ']'); println(kg_sb_str(js)); }
+    else { println(""); println(bad == 0 ? green("compare: every device agrees with the CPU reference within 1e-3") : red(f"compare: {bad} difference(s) above 1e-3")); }
+    kg_close(ref);
+    return bad == 0 ? 0 : 1;
+}
+
+// ================================================================== bench
+struct Row { suite: *u8, name: *u8, desc: *u8, ms: float, val: float, unit: *u8 }
+var rows: Row[256];
+var nrows: int;
+fn row(suite: *u8, name: *u8, desc: *u8, secs: float, val: float, unit: *u8) {
+    if (nrows < 256) { rows[nrows].suite = suite; rows[nrows].name = name; rows[nrows].desc = desc; rows[nrows].ms = secs * 1000.0; rows[nrows].val = val; rows[nrows].unit = unit; nrows++; }
+    if (O.json == 0 && O.csv == 0) { println(cat(cat(cat(cat(cat(cat(cat("    ", padr(name, 22)), padr(desc, 24)), padl(fx(secs * 1000.0, 3), 11)), " ms  "), padl(fx(val, val < 10.0 ? 2 : 1), 10)), " "), unit)); }
+}
+fn reps_for(cpu: bool, normal: int) -> int { return O.reps > 0 ? O.reps : (cpu ? 1 : normal); }
+fn bench_mem(ctx: *KgCtx, cpu: bool) {
+    let n = O.size > 0 ? O.size : (cpu ? 1 << 16 : (O.quick != 0 ? 1 << 22 : 1 << 24));
+    let x = kg_buffer(ctx, n * 4); let y = kg_buffer(ctx, n * 4);
+    if (x == null || y == null) { println(cat(cat("    ", red("cannot allocate: ")), kg_error())); return; }
+    kg_fill_f32(ctx, x, n, 1.0); kg_fill_f32(ctx, y, n, 2.0); kg_axpy_f32(ctx, y, x, 0.5, n); kg_copy(y, 0, x, 0, n * 4); kg_sum_f32(ctx, x, n); kg_sync(ctx);
+    let reps = reps_for(cpu, 10); let desc = f"{n} floats";
+    var t = kg_timer(ctx); for (r in 0..reps) { kg_copy(y, 0, x, 0, n * 4); } var dt = kg_timer_end(ctx, t) / reps; row("mem", "copy", desc, dt, (n * 8) as float / dt / 1.0e9, "GB/s");
+    t = kg_timer(ctx); for (r in 0..reps) { kg_fill_f32(ctx, x, n, 1.0); } dt = kg_timer_end(ctx, t) / reps; row("mem", "fill", desc, dt, (n * 4) as float / dt / 1.0e9, "GB/s");
+    t = kg_timer(ctx); for (r in 0..reps) { kg_axpy_f32(ctx, y, x, 0.5, n); } dt = kg_timer_end(ctx, t) / reps; row("mem", "axpy", desc, dt, (n * 12) as float / dt / 1.0e9, "GB/s");
+    t = kg_timer(ctx); for (r in 0..reps) { kg_sum_f32(ctx, x, n); } dt = kg_timer_end(ctx, t) / reps; row("mem", "sum", desc, dt, (n * 4) as float / dt / 1.0e9, "GB/s");
+    kg_buffer_free(x); kg_buffer_free(y);
+}
+fn bench_launch(ctx: *KgCtx, cpu: bool) {
+    let b = kg_buffer(ctx, 1024); kg_fill_f32(ctx, b, 256, 1.0); kg_sync(ctx);
+    let reps = cpu ? 100 : 1000;
+    var t = kg_timer(ctx); for (r in 0..reps) { kg_fill_f32(ctx, b, 256, 1.0); } var dt = kg_timer_end(ctx, t) / reps;
+    row("launch", "queued launch", "256 floats", dt, 1.0 / dt / 1000.0, "k launches/s");
+    t = kg_now(); for (r in 0..reps / 4) { kg_fill_f32(ctx, b, 256, 1.0); kg_sync(ctx); } dt = (kg_now() - t) / (reps / 4);
+    row("launch", "launch + sync", "256 floats", dt, dt * 1.0e6, "us round trip");
+    kg_buffer_free(b);
+}
+fn bench_gemm(ctx: *KgCtx, cpu: bool) {
+    var sizes: int[4] = [128, 256, 512, 1024]; var cnt = cpu ? 1 : (O.quick != 0 ? 2 : 4);
+    if (cpu) { sizes[0] = 48; }
+    if (O.size > 0) { sizes[0] = O.size; cnt = 1; }
+    for (s in 0..cnt) {
+        let d = sizes[s]; let a = kg_buffer(ctx, d * d * 4); let b = kg_buffer(ctx, d * d * 4); let c = kg_buffer(ctx, d * d * 4);
+        if (a == null || b == null || c == null) { println(cat(cat("    ", red("cannot allocate: ")), kg_error())); return; }
+        kg_rand_uniform_f32(ctx, a, d * d, 1, 0.0, 1.0); kg_rand_uniform_f32(ctx, b, d * d, 2, 0.0, 1.0);
+        let flop = 2.0 * d as float * d as float * d as float; let reps = reps_for(cpu, d >= 1024 ? 2 : 5); let desc = f"{d}x{d}x{d}";
+        kg_gemm_f32(ctx, c, a, b, d, d, d, 0, 0, 1.0, 0.0); kg_matmul_basic_f32(ctx, c, a, b, d, d, d); kg_sync(ctx);
+        var t = kg_timer(ctx); for (r in 0..reps) { kg_gemm_f32(ctx, c, a, b, d, d, d, 0, 0, 1.0, 0.0); } let dm = kg_timer_end(ctx, t) / reps;
+        row("gemm", "tiled", desc, dm, flop / dm / 1.0e9, "GFLOP/s");
+        t = kg_timer(ctx); for (r in 0..reps) { kg_matmul_basic_f32(ctx, c, a, b, d, d, d); } let db = kg_timer_end(ctx, t) / reps;
+        row("gemm", "basic", desc, db, flop / db / 1.0e9, "GFLOP/s");
+        let bias = kg_buffer(ctx, d * 4); kg_fill_f32(ctx, bias, d, 0.1);
+        kg_dense_f32(ctx, c, a, b, bias, d, d, d, ACT_GELU); kg_gemm_f32(ctx, c, a, b, d, d, d, 1, 1, 1.0, 0.0); kg_sync(ctx);        // compile these variants before timing
+        t = kg_timer(ctx); for (r in 0..reps) { kg_dense_f32(ctx, c, a, b, bias, d, d, d, ACT_GELU); } let df = kg_timer_end(ctx, t) / reps;
+        row("gemm", "dense+bias+gelu", desc, df, flop / df / 1.0e9, "GFLOP/s");
+        t = kg_timer(ctx); for (r in 0..reps) { kg_gemm_f32(ctx, c, a, b, d, d, d, 1, 1, 1.0, 0.0); } let dt2 = kg_timer_end(ctx, t) / reps;
+        row("gemm", "tiled A^T B^T", desc, dt2, flop / dt2 / 1.0e9, "GFLOP/s");
+        if (O.json == 0 && O.csv == 0) { println(cat("    ", dim(f"-> kg_matmul_f32 would use the {dm < db ? "tiled" : "basic"} kernel ({fx(db / dm, 2)}x)"))); }
+        kg_buffer_free(a); kg_buffer_free(b); kg_buffer_free(c); kg_buffer_free(bias);
+    }
+}
+fn bench_sort(ctx: *KgCtx, cpu: bool) {
+    let n = O.size > 0 ? O.size : (cpu ? 1 << 12 : (O.quick != 0 ? 1 << 18 : 1 << 20));
+    let k = kg_buffer(ctx, n * 4); let idx = kg_buffer(ctx, n * 4); let v = kg_buffer(ctx, n * 4);
+    if (k == null || idx == null || v == null) { println(cat(cat("    ", red("cannot allocate: ")), kg_error())); return; }
+    kg_rand_uniform_f32(ctx, k, n, 1, 0.0, 1.0); kg_sort_f32(ctx, k, n); kg_argsort_f32(ctx, idx, k, n); kg_fill_u32(ctx, v, n, 1); kg_sort_pairs_f32(ctx, k, v, n); kg_sync(ctx);   // compiles every variant
+    let reps = reps_for(cpu, 3); let desc = f"{n} keys";
+    var tot = 0.0;
+    for (r in 0..reps) { kg_rand_uniform_f32(ctx, k, n, 10 + r, 0.0, 1.0); let t = kg_timer(ctx); kg_sort_f32(ctx, k, n); tot += kg_timer_end(ctx, t); }
+    var dt = tot / reps; row("sort", "sort f32", desc, dt, n as float / dt / 1.0e6, "Mkeys/s");
+    kg_rand_uniform_f32(ctx, k, n, 3, 0.0, 1.0);
+    var t = kg_timer(ctx); kg_argsort_f32(ctx, idx, k, n); dt = kg_timer_end(ctx, t); row("sort", "argsort f32", desc, dt, n as float / dt / 1.0e6, "Mkeys/s");
+    kg_rand_uniform_f32(ctx, k, n, 4, 0.0, 1.0); kg_fill_u32(ctx, v, n, 1);
+    t = kg_timer(ctx); kg_sort_pairs_f32(ctx, k, v, n); dt = kg_timer_end(ctx, t); row("sort", "sort pairs f32", desc, dt, n as float / dt / 1.0e6, "Mkeys/s");
+    kg_buffer_free(k); kg_buffer_free(idx); kg_buffer_free(v);
+}
+fn bench_scan(ctx: *KgCtx, cpu: bool) {
+    let n = O.size > 0 ? O.size : (cpu ? 1 << 12 : (O.quick != 0 ? 1 << 20 : 1 << 22));
+    let a = kg_buffer(ctx, n * 4); let o = kg_buffer(ctx, n * 4); let m = kg_buffer(ctx, n * 4); let c = kg_buffer(ctx, n * 4);
+    if (a == null || o == null || m == null || c == null) { println(cat(cat("    ", red("cannot allocate: ")), kg_error())); return; }
+    kg_fill_f32(ctx, a, n, 1.0); kg_fill_u32(ctx, m, n, 1); kg_scan_f32(ctx, o, a, n); kg_compact(ctx, c, a, m, n); kg_sync(ctx);
+    let reps = reps_for(cpu, 5); let desc = f"{n} elements";
+    var t = kg_timer(ctx); for (r in 0..reps) { kg_scan_f32(ctx, o, a, n); } var dt = kg_timer_end(ctx, t) / reps; row("scan", "scan f32", desc, dt, (n * 8) as float / dt / 1.0e9, "GB/s");
+    t = kg_timer(ctx); for (r in 0..reps) { kg_compact(ctx, c, a, m, n); } dt = kg_timer_end(ctx, t) / reps; row("scan", "compaction", desc, dt, (n * 4) as float / dt / 1.0e9, "GB/s");
+    kg_buffer_free(a); kg_buffer_free(o); kg_buffer_free(m); kg_buffer_free(c);
+}
+fn bench_fft(ctx: *KgCtx, cpu: bool) {
+    var n = O.size > 0 ? O.size : (cpu ? 1 << 10 : (O.quick != 0 ? 1 << 16 : 1 << 20));
+    var l2 = 0; while ((1 << l2) < n) { l2++; } n = 1 << l2;
+    let a = kg_buffer(ctx, n * 8); let o = kg_buffer(ctx, n * 8);
+    if (a == null || o == null) { println(cat(cat("    ", red("cannot allocate: ")), kg_error())); return; }
+    kg_fill_f32(ctx, a, n * 2, 1.0); kg_fft_f32(ctx, o, a, n, 1, 0); kg_sync(ctx);
+    let reps = reps_for(cpu, 5);
+    let t = kg_timer(ctx); for (r in 0..reps) { kg_fft_f32(ctx, o, a, n, 1, 0); } let dt = kg_timer_end(ctx, t) / reps;
+    row("fft", "complex fft", f"{n} points", dt, 5.0 * n as float * l2 as float / dt / 1.0e9, "GFLOP/s (5 N log2 N)");
+    kg_buffer_free(a); kg_buffer_free(o);
+}
+fn bench_nn(ctx: *KgCtx, cpu: bool) {
+    let reps = reps_for(cpu, 5);
+    let R = cpu ? 64 : 4096; let C = cpu ? 128 : 1024;
+    let x = kg_buffer(ctx, R * C * 4); let y = kg_buffer(ctx, R * C * 4);
+    kg_rand_normal_f32(ctx, x, R * C, 1, 0.0, 1.0); kg_softmax_f32(ctx, y, x, R, C); kg_layernorm_f32(ctx, y, x, null, null, R, C, 1e-5); kg_sync(ctx);
+    var t = kg_timer(ctx); for (r in 0..reps) { kg_softmax_f32(ctx, y, x, R, C); } var dt = kg_timer_end(ctx, t) / reps; row("nn", "softmax", f"{R}x{C}", dt, (R * C * 8) as float / dt / 1.0e9, "GB/s");
+    t = kg_timer(ctx); for (r in 0..reps) { kg_layernorm_f32(ctx, y, x, null, null, R, C, 1e-5); } dt = kg_timer_end(ctx, t) / reps; row("nn", "layernorm", f"{R}x{C}", dt, (R * C * 8) as float / dt / 1.0e9, "GB/s");
+    let B = cpu ? 2 : 8; let S = cpu ? 32 : 256; let D = 64;
+    let q = kg_buffer(ctx, B * S * D * 4); let k = kg_buffer(ctx, B * S * D * 4); let v = kg_buffer(ctx, B * S * D * 4); let o = kg_buffer(ctx, B * S * D * 4);
+    kg_rand_normal_f32(ctx, q, B * S * D, 2, 0.0, 1.0); kg_rand_normal_f32(ctx, k, B * S * D, 3, 0.0, 1.0); kg_rand_normal_f32(ctx, v, B * S * D, 4, 0.0, 1.0);
+    kg_attention_f32(ctx, o, q, k, v, B, S, S, D, 0.125, 1); kg_sync(ctx);
+    let aflop = 4.0 * B as float * S as float * S as float * D as float;
+    t = kg_timer(ctx); for (r in 0..reps) { kg_attention_f32(ctx, o, q, k, v, B, S, S, D, 0.125, 1); } dt = kg_timer_end(ctx, t) / reps; row("nn", "causal attention", f"{B}x{S}x{D}", dt, aflop / dt / 1.0e9, "GFLOP/s");
+    let N = cpu ? 1 : 8; let Cc = cpu ? 4 : 16; let H = cpu ? 16 : 64; let F = cpu ? 4 : 32;
+    let xi = kg_buffer(ctx, N * Cc * H * H * 4); let w = kg_buffer(ctx, F * Cc * 9 * 4); let co = kg_buffer(ctx, N * F * H * H * 4);
+    kg_rand_normal_f32(ctx, xi, N * Cc * H * H, 5, 0.0, 1.0); kg_rand_normal_f32(ctx, w, F * Cc * 9, 6, 0.0, 0.2);
+    kg_conv2d_f32(ctx, co, xi, w, null, N, Cc, H, H, F, 3, 3, 1, 1, ACT_RELU); kg_sync(ctx);
+    let cflop = 2.0 * N as float * F as float * H as float * H as float * Cc as float * 9.0;
+    t = kg_timer(ctx); for (r in 0..reps) { kg_conv2d_f32(ctx, co, xi, w, null, N, Cc, H, H, F, 3, 3, 1, 1, ACT_RELU); } dt = kg_timer_end(ctx, t) / reps; row("nn", "conv2d 3x3", f"{N}x{Cc}x{H}x{H}->{F}", dt, cflop / dt / 1.0e9, "GFLOP/s");
+}
+fn cmd_bench() -> int {
+    var sel: int[32]; let n = select_devices(&sel[0]);
+    if (n == 0) { return no_device(); }
+    var firstdev = true;
+    let js = kg_sb_new(); kg_sb_s(js, "["); var jfirst = true;
+    if (O.csv != 0) { println("device,suite,name,size,ms,value,unit"); }
+    for (q in 0..n) {
+        let i = sel[q]; let ctx = kg_open(i);
+        if (O.json == 0 && O.csv == 0) { println(bold(dev_title(i))); }
+        if (ctx == null) { println(cat(cat("    ", red("cannot open: ")), kg_error())); continue; }
+        let cpu = ck_is_cpu(ctx);
+        nrows = 0;
+        kg_set_error("");
+        if (in_list(O.suite, "mem")) { if (O.json == 0 && O.csv == 0) { println(dim("  mem")); } bench_mem(ctx, cpu); }
+        if (in_list(O.suite, "launch")) { if (O.json == 0 && O.csv == 0) { println(dim("  launch")); } bench_launch(ctx, cpu); }
+        if (in_list(O.suite, "gemm")) { if (O.json == 0 && O.csv == 0) { println(dim("  gemm")); } bench_gemm(ctx, cpu); }
+        if (in_list(O.suite, "sort")) { if (O.json == 0 && O.csv == 0) { println(dim("  sort")); } bench_sort(ctx, cpu); }
+        if (in_list(O.suite, "scan")) { if (O.json == 0 && O.csv == 0) { println(dim("  scan")); } bench_scan(ctx, cpu); }
+        if (in_list(O.suite, "fft")) { if (O.json == 0 && O.csv == 0) { println(dim("  fft")); } bench_fft(ctx, cpu); }
+        if (in_list(O.suite, "nn")) { if (O.json == 0 && O.csv == 0) { println(dim("  nn")); } bench_nn(ctx, cpu); }
+        let err = kg_error();
+        if (err[0] != 0) { println(cat(cat("    ", yellow("last error: ")), err)); }
+        for (r in 0..nrows) {
+            if (O.csv != 0) { println(f"{i},{rows[r].suite},{rows[r].name},{rows[r].desc},{fx(rows[r].ms, 4)},{fx(rows[r].val, 4)},{rows[r].unit}"); }
+            if (O.json != 0) {
+                if (!jfirst) { kg_sb_c(js, ','); } jfirst = false;
+                kg_sb_c(js, '{'); jkey(js, "device"); kg_sb_i(js, i); kg_sb_c(js, ','); jkey(js, "suite"); jq(js, rows[r].suite); kg_sb_c(js, ',');
+                jkey(js, "name"); jq(js, rows[r].name); kg_sb_c(js, ','); jkey(js, "size"); jq(js, rows[r].desc); kg_sb_c(js, ',');
+                jkey(js, "ms"); jf(js, rows[r].ms); kg_sb_c(js, ','); jkey(js, "value"); jf(js, rows[r].val); kg_sb_c(js, ','); jkey(js, "unit"); jq(js, rows[r].unit); kg_sb_c(js, '}');
+            }
+        }
+        kg_close(ctx);
+    }
+    if (O.json != 0) { kg_sb_c(js, ']'); println(kg_sb_str(js)); }
+    return 0;
+}
+
+// ================================================================== profile
+fn cmd_profile() -> int {
+    var sel: int[32]; let n = select_devices(&sel[0]);
+    if (n == 0) { return no_device(); }
+    for (q in 0..n) {
+        let i = sel[q]; let ctx = kg_open(i);
+        println(bold(dev_title(i)));
+        if (ctx == null) { println(cat(cat("    ", red("cannot open: ")), kg_error())); continue; }
+        let isc = ck_is_cpu(ctx);
+        let d = isc ? 48 : 256; let sn = isc ? 1 << 11 : 1 << 18;
+        let a = kg_buffer(ctx, d * d * 4); let b = kg_buffer(ctx, d * d * 4); let c = kg_buffer(ctx, d * d * 4);
+        kg_rand_normal_f32(ctx, a, d * d, 1, 0.0, 1.0); kg_rand_normal_f32(ctx, b, d * d, 2, 0.0, 1.0);
+        let sk = kg_buffer(ctx, sn * 4); let ss = kg_buffer(ctx, sn * 4); let f1 = kg_buffer(ctx, sn * 8); let f2 = kg_buffer(ctx, sn * 8); kg_fill_f32(ctx, f1, sn * 2, 1.0);
+        for (pass in 0..2) {
+            if (pass == 1) { kg_sync(ctx); kg_profile_reset(ctx); kg_profile(ctx, 1); }       // pass 0 compiles every kernel, pass 1 is timed
+            kg_gemm_f32(ctx, c, a, b, d, d, d, 0, 1, 1.0, 0.0); kg_layernorm_f32(ctx, c, c, null, null, d, d, 1e-5); kg_softmax_f32(ctx, c, c, d, d);
+            kg_rand_uniform_f32(ctx, sk, sn, 3, 0.0, 1.0); kg_sort_f32(ctx, sk, sn); kg_scan_f32(ctx, ss, sk, sn); kg_fft_f32(ctx, f2, f1, sn, 1, 0);
+        }
+        println(kg_profile_report(ctx));
+        println(dim(kg_stats(ctx)));
+        kg_close(ctx);
+    }
+    return 0;
+}
+
+// ================================================================== dump
+const KN = 31;
+fn kname(i: int) -> *u8 {
+    return match (i) {
+        0 => "fill", 1 => "add", 2 => "sigmoid", 3 => "reduce", 4 => "matmul", 5 => "transpose", 6 => "softmax", 7 => "scan", 8 => "scan_add", 9 => "histogram",
+        10 => "sort", 11 => "gemm", 12 => "gemm_t", 13 => "sort_local", 14 => "sort_merge", 15 => "sort_global", 16 => "sort_prep", 17 => "scan_u32", 18 => "norm",
+        19 => "softmax_ex", 20 => "conv", 21 => "pool", 22 => "fft_rev", 23 => "fft_pass", 24 => "rand", 25 => "bcast", 26 => "copy_nd", 27 => "reduce_rows",
+        28 => "reduce_axis", 29 => "argaxis", _ => "all_ops"
+    };
+}
+fn kprog(i: int) -> *KgProg {
+    return match (i) {
+        0 => ops_prog_fill(), 1 => ops_prog_binary(OP_ADD), 2 => ops_prog_unary(OPU_SIGMOID), 3 => ops_prog_reduce(0), 4 => ops_prog_matmul(), 5 => ops_prog_transpose(),
+        6 => ops_prog_softmax(), 7 => ops_prog_scan_block(), 8 => ops_prog_scan_add(), 9 => ops_prog_hist(), 10 => ops_prog_bitonic(),
+        11 => lin_prog_gemm(0, 0, ACT_GELU, 1), 12 => lin_prog_gemm(1, 1, ACT_NONE, 0), 13 => alg_prog_sort_local(1), 14 => alg_prog_sort_merge(1), 15 => alg_prog_sort_global(1),
+        16 => alg_prog_sort_prep(2, 2), 17 => alg_prog_scan_block(KT_U32, 1), 18 => nn_prog_norm(0, 1, 1), 19 => nn_prog_softmax(0, 1), 20 => nn_prog_conv(1, ACT_RELU),
+        21 => nn_prog_pool(0), 22 => alg_prog_fft_rev(), 23 => alg_prog_fft_pass(), 24 => alg_prog_rand(2), 25 => nn_prog_bcast(OP_ADD), 26 => nn_prog_copynd(),
+        27 => nn_prog_reduce_rows(RED_MEAN), 28 => nn_prog_reduce_strided(RED_MAX), 29 => nn_prog_argaxis(0), _ => ao_prog()
+    };
+}
+fn tyname(t: int) -> *u8 { return t == KT_F32 ? "f32" : (t == KT_U32 ? "u32" : (t == KT_I32 ? "i32" : "bool")); }
+fn kinfo(p: *KgProg) -> *u8 {
+    let s = kg_sb_new();
+    kg_sb_s(s, "kernel "); kg_sb_s(s, p->name); kg_sb_s(s, f"   {p->n} instructions, work-group {p->lx}x{p->ly}x{p->lz}\n");
+    for (i in 0..p->nbuf) { kg_sb_s(s, f"  buffer {i}: {tyname(p->buf_ty[i])} {p->buf_ro[i] != 0 ? "read-only" : "read-write"}\n"); }
+    for (i in 0..p->nsc) { kg_sb_s(s, f"  scalar {i}: {tyname(p->sc_ty[i])}\n"); }
+    var shb = 0; for (i in 0..p->nsh) { kg_sb_s(s, f"  shared {i}: {tyname(p->sh_ty[i])} x {p->sh_len[i]}\n"); shb += p->sh_len[i] * 4; }
+    kg_sb_s(s, f"  shared memory {shb} bytes\n");
+    return kg_sb_str(s);
+}
+fn dump_one(p: *KgProg, fmt: *u8, file: *u8) -> int {
+    if (kb_finish(p) != 0) { println(cat(red("error: "), kg_error())); return 1; }
+    if (eq(fmt, "info")) { let t = kinfo(p); if (file != null) { kg_save_file(file, t, strlen(t)); println("wrote", file); } else { println(t); } return 0; }
+    if (eq(fmt, "spirv")) {
+        var nw = 0; let w = kg_emit_spirv(p, &nw);
+        if (w == null) { println(cat(red("error: "), kg_error())); return 1; }
+        if (file == null) { println("spirv output is binary: give a file with -o"); return 2; }
+        if (!kg_save_file(file, w as *u8, nw * 4)) { println(red("cannot write"), file); return 1; }
+        println(f"wrote {nw * 4} bytes of SPIR-V to {file}"); return 0;
+    }
+    var text: *u8 = null;
+    if (eq(fmt, "ir")) { text = kb_dump(p); } else if (eq(fmt, "opencl")) { text = kg_emit_c(p, KG_C_OPENCL); } else if (eq(fmt, "msl")) { text = kg_emit_c(p, KG_C_MSL); } else if (eq(fmt, "ptx")) { text = kg_emit_ptx(p, 50); } else if (eq(fmt, "hlsl")) { text = kg_emit_hlsl(p); }
+    else { println(f"error: unknown format '{fmt}' (ir | opencl | msl | ptx | hlsl | spirv | info)"); return 2; }
+    if (text == null) { println(cat(red("error: "), kg_error())); return 1; }
+    if (file != null) { if (!kg_save_file(file, text, strlen(text))) { println(red("cannot write"), file); return 1; } println("wrote", file); } else { println(text); }
+    return 0;
+}
+fn cmd_dump() -> int {
+    if (O.list != 0) { for (i in 0..KN) { let p = kprog(i); kb_finish(p); println(cat(padr(kname(i), 14), dim(f"{p->n} instructions, {p->nbuf} buffers, {p->nsc} scalars, work-group {p->lx}x{p->ly}x{p->lz}"))); } return 0; }
+    if (O.all != 0) {
+        if (O.out == null) { println("error: --all needs -o <prefix>"); return 2; }
+        var bad = 0;
+        for (i in 0..KN) {
+            let nm = kname(i);
+            for (f in 0..6) {
+                let fmt = f == 0 ? "ir" : (f == 1 ? "opencl" : (f == 2 ? "msl" : (f == 3 ? "spirv" : (f == 4 ? "ptx" : "hlsl")))); let ext = f == 0 ? "ir" : (f == 1 ? "cl" : (f == 2 ? "metal" : (f == 3 ? "spv" : (f == 4 ? "ptx" : "hlsl"))));
+                let path = f"{O.out}_{nm}.{ext}";
+                bad += dump_one(kprog(i), fmt, path) != 0 ? 1 : 0;
+            }
+        }
+        println(bad == 0 ? green(f"wrote {KN * 6} files") : red(f"{bad} failure(s)"));
+        return bad == 0 ? 0 : 1;
+    }
+    if (O.npos < 1) { println("usage: kgpu dump <kernel> <ir|opencl|msl|ptx|hlsl|spirv|info> [-o file]   (kgpu dump --list)"); return 2; }
+    // the output file may also be given as a third argument (kgpu 1.0 style)
+    for (i in 0..KN) {
+        if (eq(kname(i), (O.pos[0] as *u8))) { return dump_one(kprog(i), O.npos > 1 ? (O.pos[1] as *u8) : "info", O.out != null ? O.out : (O.npos > 2 ? (O.pos[2] as *u8) : null)); }
+    }
+    println(cat(red("error: "), f"unknown kernel '{(O.pos[0] as *u8)}' - `kgpu dump --list` shows them"));
+    return 2;
+}
+
+
+// ================================================================== render
+fn render_name(out: *u8, frame: int, frames: int) -> *u8 {
+    if (frames <= 1) { return out; }
+    let n = strlen(out); var dot = n; while (dot > 0 && out[dot - 1] != '.') { dot--; }
+    if (dot == 0) { return f"{out}_{kg_fixed(frame as float, 0, 4)}"; }
+    let base = alloc(n + 16) as *u8; memcpy(base, out, dot - 1); base[dot - 1] = 0;
+    let num = kg_fixed(frame as float, 0, 4); let nb = strlen(num); for (i in 0..nb) { if (num[i] == ' ') { num[i] = '0'; } }
+    return f"{base}_{num}.{out + dot}";
+}
+fn cmd_render() -> int {
+    var sel: int[32]; var n = select_devices(&sel[0]);
+    if (n == 0) { return no_device(); }
+    var di = sel[0];
+    if (O.dev == null && O.backend == null) { di = kg_best_device(0); }
+    let ctx = kg_open(di);
+    if (ctx == null) { println(cat(red("error: "), f"cannot open the device: {kg_error()}")); return 1; }
+    let isc = ck_is_cpu(ctx);
+    let w = O.width > 0 ? O.width : (isc ? 96 : 640); let h = O.height > 0 ? O.height : (isc ? 54 : 360); let ssaa = O.ssaa > 0 ? O.ssaa : (isc ? 1 : 2);
+    let name = O.scene != null ? O.scene : "showcase";
+    let out = O.out != null ? O.out : "render.png";
+    var scene: *GfxScene = null;
+    if (O.obj != null) {
+        scene = gfx_scene(ctx);
+        let m = gfx_load_obj(O.obj);
+        if (m == null) { println(cat(red("error: "), kg_error())); return 1; }
+        var lo: float[3] = [1.0e30, 1.0e30, 1.0e30]; var hi: float[3] = [-1.0e30, -1.0e30, -1.0e30];
+        for (i in 0..m->nv) { for (k in 0..3) { let v = m->pos[i * 3 + k] as float; if (v < lo[k]) { lo[k] = v; } if (v > hi[k]) { hi[k] = v; } } }
+        var ext = 0.0; for (k in 0..3) { if (hi[k] - lo[k] > ext) { ext = hi[k] - lo[k]; } }
+        let sc = 2.0 / ext;
+        let mi = gfx_add_mesh(scene, m); let mt = gfx_material(scene, 0.9, 0.75, 0.35, 0.6, 40.0, 0.0);
+        gfx_add_instance(scene, mi, gm_mul(gm_scale(sc, sc, sc), gm_translate(0.0 - (lo[0] + hi[0]) * 0.5, 0.0 - (lo[1] + hi[1]) * 0.5, 0.0 - (lo[2] + hi[2]) * 0.5)), mt);
+        gfx_directional_light(scene, -0.5, -0.8, -0.6, 1.0, 0.97, 0.9, 1.0); gfx_point_light(scene, 3.0, 2.0, 3.0, 0.6, 0.7, 1.0, 1.0, 6.0);
+    } else { scene = gfx_demo_scene(ctx, name); }
+    if (O.shadows != 0) { scene->shadows = 1; } else if (isc) { scene->shadows = 0; }
+    let frames = O.frames > 0 ? O.frames : 1;
+    if (O.quiet == 0) { println(f"{kg_describe(ctx)}: {O.obj != null ? O.obj : name}, {w}x{h}, {ssaa}x{ssaa} supersampling, shadows {scene->shadows != 0 ? "on" : "off"}, {frames} frame(s)"); }
+    var total = 0.0;
+    for (f in 0..frames) {
+        let cam = O.obj != null ? gfx_camera(sin(f as float * 6.2831853 / frames as float) * 4.0, 1.5, cos(f as float * 6.2831853 / frames as float) * 4.0, 0.0, 0.0, 0.0, 40.0) : gfx_demo_camera(name, f as float * 6.2831853 / frames as float);
+        let t0 = kg_timer(ctx);
+        let px = gfx_render_rgba(scene, cam, w, h, ssaa, GFX_TONE_GAMMA, 1.0);
+        let dt = kg_timer_end(ctx, t0);
+        if (px == null) { println(cat(red("error: "), f"render failed: {kg_error()}")); return 1; }
+        total += dt;
+        let fn_ = render_name(out, f, frames);
+        let n2 = strlen(fn_);
+        var ok = false;
+        if (n2 > 4 && fn_[n2 - 4] == '.' && (fn_[n2 - 3] == 'p' || fn_[n2 - 3] == 'P') && (fn_[n2 - 2] == 'p' || fn_[n2 - 2] == 'P')) { ok = gfx_save_ppm(fn_, px, w, h); }
+        else if (n2 > 4 && fn_[n2 - 4] == '.' && (fn_[n2 - 3] == 'b' || fn_[n2 - 3] == 'B')) { ok = gfx_save_bmp(fn_, px, w, h); }
+        else { ok = gfx_save_png(fn_, px, w, h); }
+        if (!ok) { println(cat(red("error: "), f"cannot write {fn_}")); return 1; }
+        if (O.quiet == 0) { println(f"  {fn_}: {fx(dt * 1000.0, 1)} ms ({fx(w as float * h as float * (ssaa * ssaa) as float / dt / 1.0e6, 1)} Msamples/s)"); }
+        free(px);
+    }
+    kg_close(ctx);
+    return 0;
+}
+
+// ================================================================== completion
+fn cmd_completion() -> int {
+    if (O.npos < 1) { println("usage: kgpu completion bash|zsh|powershell"); return 2; }
+    let cmds = "info doctor env selftest fuzz compare bench profile dump completion render version help";
+    let opts = "--device --backend --json --csv --quiet --verbose --color --quick --reps --size --iters --seed --secs --suite --only --out --all --list --scene --obj --width --height --ssaa --frames --shadows --help --version";
+    let sh = (O.pos[0] as *u8);
+    if (eq(sh, "bash")) {
+        println("_kgpu() {");
+        println("  local cur=\"${COMP_WORDS[COMP_CWORD]}\"");
+        println(f"  if [ $COMP_CWORD -eq 1 ]; then COMPREPLY=( $(compgen -W \"{cmds}\" -- \"$cur\") ); else COMPREPLY=( $(compgen -W \"{opts}\" -- \"$cur\") ); fi");
+        println("}");
+        println("complete -F _kgpu kgpu");
+    } else if (eq(sh, "zsh")) {
+        println("#compdef kgpu");
+        println(f"_arguments '1:command:({cmds})' '*:option:({opts})'");
+    } else if (eq(sh, "powershell")) {
+        println("Register-ArgumentCompleter -Native -CommandName kgpu -ScriptBlock {");
+        println("  param($word, $ast, $pos)");
+        println(f"  $cmds = '{cmds}'.Split(' '); $opts = '{opts}'.Split(' ')");
+        println("  $n = $ast.CommandElements.Count");
+        println("  $list = if ($n -le 2) { $cmds } else { $opts }");
+        println("  $list | Where-Object { $_ -like \"$word*\" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }");
+        println("}");
+    } else { println(f"error: unknown shell '{sh}' (bash | zsh | powershell)"); return 2; }
+    return 0;
+}
+
+fn main(argc: int, argv: **u8) -> int {
+    let pr = parse(argc, argv);
+    if (pr != 0) { return pr; }
+    let c = O.cmd;
+    if (eq(c, "help")) { return O.npos > 0 ? help_cmd((O.pos[0] as *u8)) : help_overview(); }
+    if (eq(c, "version")) { println(f"kgpu {KGPU_VERSION}"); return 0; }
+    if (eq(c, "info") || eq(c, "devices") || eq(c, "list")) { return cmd_info(); }
+    if (eq(c, "doctor")) { return cmd_doctor(); }
+    if (eq(c, "env")) { return cmd_env(); }
+    if (eq(c, "selftest") || eq(c, "test")) { return cmd_selftest(); }
+    if (eq(c, "fuzz")) { return cmd_fuzz(); }
+    if (eq(c, "compare") || eq(c, "diff")) { return cmd_compare(); }
+    if (eq(c, "bench")) { return cmd_bench(); }
+    if (eq(c, "profile")) { return cmd_profile(); }
+    if (eq(c, "render")) { return cmd_render(); }
+    if (eq(c, "dump")) { return cmd_dump(); }
+    if (eq(c, "completion")) { return cmd_completion(); }
+    println(cat(red("error: "), f"unknown command '{c}'"));
+    println("run `kgpu help` for the list of commands");
+    return 2;
+}

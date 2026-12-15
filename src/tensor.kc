@@ -1,0 +1,267 @@
+// tensor.kc -- a small tensor library on top of kgpu: contiguous f32 (or u32 index) tensors of up to 4 dimensions with NumPy-style
+// broadcasting, batched matmul, axis reductions, softmax, layer norm, attention, convolution and pooling.
+// Every function returns a NEW tensor (null on error: see kg_error()); release with kt_free.
+// Author: Divyanshu Sinha (MIT License)
+import "nn.kc";
+
+const KT_DT_F32 = 1;
+const KT_DT_U32 = 2;
+
+struct KgTensor { ctx: *KgCtx, buf: *KgBuf, nd: int, shape: int[4], dtype: int, owns: int }
+
+fn kt_numel(t: *KgTensor) -> int { var n = 1; for (i in 0..t->nd) { n = n * t->shape[i]; } return n; }
+fn kt_dim(t: *KgTensor, axis: int) -> int { return t->shape[axis < 0 ? axis + t->nd : axis]; }
+
+fn kt_make(ctx: *KgCtx, nd: int, shape: *int, dtype: int) -> *KgTensor {
+    if (nd < 1 || nd > 4) { kg_set_error("kgpu: tensors have 1 to 4 dimensions"); return null; }
+    let t = alloc(sizeof(KgTensor)) as *KgTensor;
+    t->ctx = ctx; t->nd = nd; t->dtype = dtype; t->owns = 1;
+    var n = 1;
+    for (i in 0..nd) { if (shape[i] < 1) { kg_set_error("kgpu: a tensor dimension must be at least 1"); free(t as *u8); return null; } t->shape[i] = shape[i]; n = n * shape[i]; }
+    t->buf = kg_buffer(ctx, n * 4);
+    if (t->buf == null) { free(t as *u8); return null; }
+    return t;
+}
+fn kt_new(ctx: *KgCtx, nd: int, shape: *int) -> *KgTensor { return kt_make(ctx, nd, shape, KT_DT_F32); }
+fn kt_new_u32(ctx: *KgCtx, nd: int, shape: *int) -> *KgTensor { return kt_make(ctx, nd, shape, KT_DT_U32); }
+fn kt_new1(ctx: *KgCtx, a: int) -> *KgTensor { var s: int[4] = [a, 1, 1, 1]; return kt_new(ctx, 1, &s[0]); }
+fn kt_new2(ctx: *KgCtx, a: int, b: int) -> *KgTensor { var s: int[4] = [a, b, 1, 1]; return kt_new(ctx, 2, &s[0]); }
+fn kt_new3(ctx: *KgCtx, a: int, b: int, c: int) -> *KgTensor { var s: int[4] = [a, b, c, 1]; return kt_new(ctx, 3, &s[0]); }
+fn kt_new4(ctx: *KgCtx, a: int, b: int, c: int, d: int) -> *KgTensor { var s: int[4] = [a, b, c, d]; return kt_new(ctx, 4, &s[0]); }
+fn kt_free(t: *KgTensor) { if (t == null) { return; } if (t->owns != 0) { kg_buffer_free(t->buf); } free(t as *u8); }
+/// a tensor holding a copy of host data (f32 values, or u32 for dtype KT_DT_U32)
+fn kt_from_host(ctx: *KgCtx, host: *u8, nd: int, shape: *int, dtype: int) -> *KgTensor {
+    let t = kt_make(ctx, nd, shape, dtype);
+    if (t == null) { return null; }
+    kg_write(t->buf, 0, host, kt_numel(t) * 4);
+    return t;
+}
+/// a new host array with the contents (free it with free())
+fn kt_to_host(t: *KgTensor) -> *u8 { return kg_to_host(t->buf, kt_numel(t) * 4); }
+fn kt_fill(t: *KgTensor, v: float) -> int { return kg_fill_f32(t->ctx, t->buf, kt_numel(t), v); }
+/// a view of the same memory with another shape (same number of elements); the view does not own the buffer
+fn kt_reshape(t: *KgTensor, nd: int, shape: *int) -> *KgTensor {
+    var n = 1; for (i in 0..nd) { n = n * shape[i]; }
+    if (nd < 1 || nd > 4 || n != kt_numel(t)) { kg_set_error("kgpu: reshape must keep the number of elements"); return null; }
+    let v = alloc(sizeof(KgTensor)) as *KgTensor;
+    v->ctx = t->ctx; v->buf = t->buf; v->nd = nd; v->dtype = t->dtype; v->owns = 0;
+    for (i in 0..nd) { v->shape[i] = shape[i]; }
+    return v;
+}
+fn kt_clone(t: *KgTensor) -> *KgTensor {
+    let c = kt_make(t->ctx, t->nd, &t->shape[0], t->dtype);
+    if (c != null) { kg_copy(c->buf, 0, t->buf, 0, kt_numel(t) * 4); }
+    return c;
+}
+fn kt_random(ctx: *KgCtx, nd: int, shape: *int, seed: int, mean: float, std: float) -> *KgTensor {
+    let t = kt_new(ctx, nd, shape);
+    if (t != null) { kg_rand_normal_f32(ctx, t->buf, kt_numel(t), seed, mean, std); }
+    return t;
+}
+
+// ---- broadcasting element-wise operations (shapes are aligned on the right, a dimension of 1 stretches)
+fn kt_binary(op: int, a: *KgTensor, b: *KgTensor) -> *KgTensor {
+    if (a->ctx != b->ctx) { kg_set_error("kgpu: tensors of different devices"); return null; }
+    let nd = a->nd > b->nd ? a->nd : b->nd;
+    var shape: int[4] = [1, 1, 1, 1]; var sa: int[4] = [0, 0, 0, 0]; var sb: int[4] = [0, 0, 0, 0];
+    var sta = 1; var stb = 1;
+    for (k in 0..nd) {                                      // k counts from the last dimension
+        let ia = a->nd - 1 - k; let ib = b->nd - 1 - k;
+        let da = ia >= 0 ? a->shape[ia] : 1; let db = ib >= 0 ? b->shape[ib] : 1;
+        if (da != db && da != 1 && db != 1) { kg_set_error("kgpu: shapes cannot be broadcast together"); return null; }
+        let pos = 3 - k;
+        shape[pos] = da > db ? da : db;
+        sa[pos] = da == 1 ? 0 : sta; sb[pos] = db == 1 ? 0 : stb;
+        sta = sta * da; stb = stb * db;
+    }
+    var oshape: int[4]; for (i in 0..nd) { oshape[i] = shape[4 - nd + i]; }
+    let o = kt_new(a->ctx, nd, &oshape[0]);
+    if (o == null) { return null; }
+    if (kg_bcast_f32(a->ctx, op, o->buf, a->buf, b->buf, &shape[0], &sa[0], &sb[0]) != 0) { kt_free(o); return null; }
+    return o;
+}
+fn kt_add(a: *KgTensor, b: *KgTensor) -> *KgTensor { return kt_binary(OP_ADD, a, b); }
+fn kt_sub(a: *KgTensor, b: *KgTensor) -> *KgTensor { return kt_binary(OP_SUB, a, b); }
+fn kt_mul(a: *KgTensor, b: *KgTensor) -> *KgTensor { return kt_binary(OP_MUL, a, b); }
+fn kt_div(a: *KgTensor, b: *KgTensor) -> *KgTensor { return kt_binary(OP_DIV, a, b); }
+fn kt_maximum(a: *KgTensor, b: *KgTensor) -> *KgTensor { return kt_binary(OP_MAX, a, b); }
+fn kt_minimum(a: *KgTensor, b: *KgTensor) -> *KgTensor { return kt_binary(OP_MIN, a, b); }
+/// f(x) for one of the OPU_* operations (neg abs sqrt exp log sin cos tanh relu sigmoid gelu silu ...)
+fn kt_unary(op: int, a: *KgTensor) -> *KgTensor {
+    let o = kt_make(a->ctx, a->nd, &a->shape[0], KT_DT_F32);
+    if (o == null) { return null; }
+    if (kg_unary_f32(a->ctx, op, o->buf, a->buf, kt_numel(a)) != 0) { kt_free(o); return null; }
+    return o;
+}
+fn kt_relu(a: *KgTensor) -> *KgTensor { return kt_unary(OPU_RELU, a); }
+fn kt_gelu(a: *KgTensor) -> *KgTensor { return kt_unary(OPU_GELU, a); }
+fn kt_silu(a: *KgTensor) -> *KgTensor { return kt_unary(OPU_SILU, a); }
+fn kt_sigmoid(a: *KgTensor) -> *KgTensor { return kt_unary(OPU_SIGMOID, a); }
+fn kt_tanh(a: *KgTensor) -> *KgTensor { return kt_unary(OPU_TANH, a); }
+fn kt_exp(a: *KgTensor) -> *KgTensor { return kt_unary(OPU_EXP, a); }
+fn kt_scale(a: *KgTensor, s: float, t: float) -> *KgTensor {
+    let o = kt_make(a->ctx, a->nd, &a->shape[0], KT_DT_F32);
+    if (o == null) { return null; }
+    if (kg_scale_add_f32(a->ctx, o->buf, a->buf, s, t, kt_numel(a)) != 0) { kt_free(o); return null; }
+    return o;
+}
+
+// ---- linear algebra
+/// a [..., M, K] times b [K, N] (shared by every batch) or b [..., K, N] with the same leading dimensions
+fn kt_matmul(a: *KgTensor, b: *KgTensor) -> *KgTensor {
+    if (a->nd < 2 || b->nd < 2 || a->ctx != b->ctx) { kg_set_error("kgpu: matmul needs two tensors of at least 2 dimensions on one device"); return null; }
+    let M = a->shape[a->nd - 2]; let K = a->shape[a->nd - 1]; let N = b->shape[b->nd - 1];
+    if (b->shape[b->nd - 2] != K) { kg_set_error("kgpu: matmul inner dimensions differ"); return null; }
+    var batch = 1; for (i in 0..a->nd - 2) { batch = batch * a->shape[i]; }
+    var bbatch = 1; for (i in 0..b->nd - 2) { bbatch = bbatch * b->shape[i]; }
+    if (bbatch != 1 && bbatch != batch) { kg_set_error("kgpu: matmul batch dimensions differ"); return null; }
+    var oshape: int[4]; for (i in 0..a->nd) { oshape[i] = a->shape[i]; } oshape[a->nd - 1] = N;
+    let o = kt_new(a->ctx, a->nd, &oshape[0]);
+    if (o == null) { return null; }
+    if (kg_gemm_batched_f32(a->ctx, o->buf, a->buf, b->buf, batch, M, N, K, 0, 0, M * K, bbatch == 1 ? 0 : K * N, 1.0) != 0) { kt_free(o); return null; }
+    return o;
+}
+/// y = act(x w + bias) for x [..., in], w [in, out], bias [out] or null
+fn kt_dense(x: *KgTensor, w: *KgTensor, bias: *KgTensor, act: int) -> *KgTensor {
+    let in_n = x->shape[x->nd - 1]; let out_n = w->shape[1];
+    if (w->nd != 2 || w->shape[0] != in_n) { kg_set_error("kgpu: dense: weight shape does not match the input"); return null; }
+    var oshape: int[4]; for (i in 0..x->nd) { oshape[i] = x->shape[i]; } oshape[x->nd - 1] = out_n;
+    let o = kt_new(x->ctx, x->nd, &oshape[0]);
+    if (o == null) { return null; }
+    if (kg_dense_f32(x->ctx, o->buf, x->buf, w->buf, bias != null ? bias->buf : null, kt_numel(x) / in_n, in_n, out_n, act) != 0) { kt_free(o); return null; }
+    return o;
+}
+/// swap two axes (the result is a contiguous copy)
+fn kt_transpose(a: *KgTensor, ax0: int, ax1: int) -> *KgTensor {
+    let i0 = ax0 < 0 ? ax0 + a->nd : ax0; let i1 = ax1 < 0 ? ax1 + a->nd : ax1;
+    if (i0 < 0 || i1 < 0 || i0 >= a->nd || i1 >= a->nd) { kg_set_error("kgpu: transpose axis out of range"); return null; }
+    var oshape: int[4]; for (i in 0..a->nd) { oshape[i] = a->shape[i]; }
+    oshape[i0] = a->shape[i1]; oshape[i1] = a->shape[i0];
+    let o = kt_new(a->ctx, a->nd, &oshape[0]);
+    if (o == null) { return null; }
+    // iterate over the OUTPUT shape (padded on the left to 4 dims); source strides are those of `a` with the two axes swapped
+    var pad: int[4] = [1, 1, 1, 1]; var ss: int[4] = [0, 0, 0, 0]; var ds: int[4] = [0, 0, 0, 0];
+    var ast: int[4]; var st = 1;
+    for (k in 0..a->nd) { ast[a->nd - 1 - k] = st; st = st * a->shape[a->nd - 1 - k]; }
+    var sst: int[4]; for (i in 0..a->nd) { sst[i] = ast[i]; }
+    let tmp = sst[i0]; sst[i0] = sst[i1]; sst[i1] = tmp;
+    var dst: int[4]; st = 1; for (k in 0..a->nd) { dst[a->nd - 1 - k] = st; st = st * oshape[a->nd - 1 - k]; }
+    let off = 4 - a->nd;
+    for (i in 0..a->nd) { pad[off + i] = oshape[i]; ss[off + i] = sst[i]; ds[off + i] = dst[i]; }
+    if (kg_copy_nd_f32(a->ctx, o->buf, a->buf, &pad[0], &ds[0], &ss[0], 0, 0) != 0) { kt_free(o); return null; }
+    return o;
+}
+/// concatenate two tensors along an axis
+fn kt_concat(a: *KgTensor, b: *KgTensor, axis: int) -> *KgTensor {
+    let ax = axis < 0 ? axis + a->nd : axis;
+    if (a->nd != b->nd || ax < 0 || ax >= a->nd || a->ctx != b->ctx) { kg_set_error("kgpu: concat needs tensors of the same rank on one device"); return null; }
+    for (i in 0..a->nd) { if (i != ax && a->shape[i] != b->shape[i]) { kg_set_error("kgpu: concat shapes differ outside the axis"); return null; } }
+    var oshape: int[4]; for (i in 0..a->nd) { oshape[i] = a->shape[i]; } oshape[ax] = a->shape[ax] + b->shape[ax];
+    let o = kt_new(a->ctx, a->nd, &oshape[0]);
+    if (o == null) { return null; }
+    var dstr: int[4]; var st = 1; for (k in 0..a->nd) { dstr[a->nd - 1 - k] = st; st = st * oshape[a->nd - 1 - k]; }
+    var r = 0;
+    for (w in 0..2) {
+        let src = w == 0 ? a : b;
+        var sstr: int[4]; st = 1; for (k in 0..a->nd) { sstr[a->nd - 1 - k] = st; st = st * src->shape[a->nd - 1 - k]; }
+        var pad: int[4] = [1, 1, 1, 1]; var ss: int[4] = [0, 0, 0, 0]; var ds: int[4] = [0, 0, 0, 0];
+        let off = 4 - a->nd;
+        for (i in 0..a->nd) { pad[off + i] = src->shape[i]; ss[off + i] = sstr[i]; ds[off + i] = dstr[i]; }
+        if (r == 0) { r = kg_copy_nd_f32(a->ctx, o->buf, src->buf, &pad[0], &ds[0], &ss[0], w == 0 ? 0 : a->shape[ax] * dstr[ax], 0); }
+    }
+    if (r != 0) { kt_free(o); return null; }
+    return o;
+}
+
+// ---- reductions and normalisation
+fn kt_reduce(a: *KgTensor, axis: int, op: int) -> *KgTensor {
+    let ax = axis < 0 ? axis + a->nd : axis;
+    if (ax < 0 || ax >= a->nd) { kg_set_error("kgpu: reduction axis out of range"); return null; }
+    var outer = 1; var inner = 1;
+    for (i in 0..ax) { outer = outer * a->shape[i]; }
+    for (i in ax + 1..a->nd) { inner = inner * a->shape[i]; }
+    var oshape: int[4]; var nd = 0;
+    for (i in 0..a->nd) { if (i != ax) { oshape[nd] = a->shape[i]; nd++; } }
+    if (nd == 0) { oshape[0] = 1; nd = 1; }
+    let o = kt_new(a->ctx, nd, &oshape[0]);
+    if (o == null) { return null; }
+    if (kg_reduce_axis_f32(a->ctx, o->buf, a->buf, outer, a->shape[ax], inner, op) != 0) { kt_free(o); return null; }
+    return o;
+}
+fn kt_sum(a: *KgTensor, axis: int) -> *KgTensor { return kt_reduce(a, axis, RED_SUM); }
+fn kt_mean(a: *KgTensor, axis: int) -> *KgTensor { return kt_reduce(a, axis, RED_MEAN); }
+fn kt_max(a: *KgTensor, axis: int) -> *KgTensor { return kt_reduce(a, axis, RED_MAX); }
+fn kt_min(a: *KgTensor, axis: int) -> *KgTensor { return kt_reduce(a, axis, RED_MIN); }
+/// index (u32 tensor) of the first maximum along an axis
+fn kt_argmax(a: *KgTensor, axis: int) -> *KgTensor {
+    let ax = axis < 0 ? axis + a->nd : axis;
+    if (ax < 0 || ax >= a->nd) { kg_set_error("kgpu: argmax axis out of range"); return null; }
+    var outer = 1; var inner = 1;
+    for (i in 0..ax) { outer = outer * a->shape[i]; }
+    for (i in ax + 1..a->nd) { inner = inner * a->shape[i]; }
+    var oshape: int[4]; var nd = 0;
+    for (i in 0..a->nd) { if (i != ax) { oshape[nd] = a->shape[i]; nd++; } }
+    if (nd == 0) { oshape[0] = 1; nd = 1; }
+    let o = kt_new_u32(a->ctx, nd, &oshape[0]);
+    if (o == null) { return null; }
+    if (kg_argmax_axis_f32(a->ctx, o->buf, a->buf, outer, a->shape[ax], inner, 0) != 0) { kt_free(o); return null; }
+    return o;
+}
+fn kt_softmax(a: *KgTensor) -> *KgTensor {
+    let o = kt_make(a->ctx, a->nd, &a->shape[0], KT_DT_F32);
+    if (o == null) { return null; }
+    let cols = a->shape[a->nd - 1];
+    if (kg_softmax_ex_f32(a->ctx, o->buf, a->buf, kt_numel(a) / cols, cols, 1.0, 0, 1, 0) != 0) { kt_free(o); return null; }
+    return o;
+}
+fn kt_layernorm(a: *KgTensor, gamma: *KgTensor, beta: *KgTensor, eps: float) -> *KgTensor {
+    let o = kt_make(a->ctx, a->nd, &a->shape[0], KT_DT_F32);
+    if (o == null) { return null; }
+    let cols = a->shape[a->nd - 1];
+    if (kg_layernorm_f32(a->ctx, o->buf, a->buf, gamma != null ? gamma->buf : null, beta != null ? beta->buf : null, kt_numel(a) / cols, cols, eps) != 0) { kt_free(o); return null; }
+    return o;
+}
+
+// ---- layers
+/// q, k, v: [..., S, D] (leading dimensions are the batch / heads); returns softmax(q k^T / sqrt(D)) v
+fn kt_attention(q: *KgTensor, k: *KgTensor, v: *KgTensor, causal: int) -> *KgTensor {
+    if (q->nd < 2 || q->nd != k->nd || k->nd != v->nd) { kg_set_error("kgpu: attention needs q, k, v of the same rank (at least 2)"); return null; }
+    let sq = q->shape[q->nd - 2]; let d = q->shape[q->nd - 1]; let sk = k->shape[k->nd - 2];
+    if (k->shape[k->nd - 1] != d || v->shape[v->nd - 1] != d || v->shape[v->nd - 2] != sk) { kg_set_error("kgpu: attention shapes do not match"); return null; }
+    let batch = kt_numel(q) / (sq * d);
+    if (kt_numel(k) / (sk * d) != batch) { kg_set_error("kgpu: attention batch dimensions differ"); return null; }
+    let o = kt_make(q->ctx, q->nd, &q->shape[0], KT_DT_F32);
+    if (o == null) { return null; }
+    if (kg_attention_f32(q->ctx, o->buf, q->buf, k->buf, v->buf, batch, sq, sk, d, 1.0 / sqrt(d as float), causal) != 0) { kt_free(o); return null; }
+    return o;
+}
+/// NCHW convolution: x [N, C, H, W], w [F, C, KH, KW], bias [F] or null
+fn kt_conv2d(x: *KgTensor, w: *KgTensor, bias: *KgTensor, stride: int, pad: int, act: int) -> *KgTensor {
+    if (x->nd != 4 || w->nd != 4 || w->shape[1] != x->shape[1]) { kg_set_error("kgpu: conv2d needs x [N,C,H,W] and w [F,C,KH,KW]"); return null; }
+    let oh = kg_conv_out_size(x->shape[2], w->shape[2], stride, pad); let ow = kg_conv_out_size(x->shape[3], w->shape[3], stride, pad);
+    if (oh < 1 || ow < 1) { kg_set_error("kgpu: the kernel is larger than the padded input"); return null; }
+    let o = kt_new4(x->ctx, x->shape[0], w->shape[0], oh, ow);
+    if (o == null) { return null; }
+    if (kg_conv2d_f32(x->ctx, o->buf, x->buf, w->buf, bias != null ? bias->buf : null, x->shape[0], x->shape[1], x->shape[2], x->shape[3], w->shape[0], w->shape[2], w->shape[3], stride, pad, act) != 0) { kt_free(o); return null; }
+    return o;
+}
+fn kt_pool2d(x: *KgTensor, k: int, stride: int, pad: int, avg: int) -> *KgTensor {
+    if (x->nd != 4) { kg_set_error("kgpu: pooling needs [N,C,H,W]"); return null; }
+    let oh = kg_conv_out_size(x->shape[2], k, stride, pad); let ow = kg_conv_out_size(x->shape[3], k, stride, pad);
+    if (oh < 1 || ow < 1) { kg_set_error("kgpu: the window is larger than the padded input"); return null; }
+    let o = kt_new4(x->ctx, x->shape[0], x->shape[1], oh, ow);
+    if (o == null) { return null; }
+    if (kg_pool2d_f32(x->ctx, o->buf, x->buf, x->shape[0] * x->shape[1], x->shape[2], x->shape[3], k, stride, pad, avg) != 0) { kt_free(o); return null; }
+    return o;
+}
+fn kt_maxpool2d(x: *KgTensor, k: int, stride: int) -> *KgTensor { return kt_pool2d(x, k, stride, 0, 0); }
+fn kt_avgpool2d(x: *KgTensor, k: int, stride: int) -> *KgTensor { return kt_pool2d(x, k, stride, 0, 1); }
+/// rows of a [V, D] table picked by a u32 tensor of indices: the result has the shape of idx plus a last dimension D
+fn kt_embedding(table: *KgTensor, idx: *KgTensor) -> *KgTensor {
+    if (table->nd != 2 || idx->dtype != KT_DT_U32 || idx->nd > 3) { kg_set_error("kgpu: embedding needs a [V, D] table and a u32 index tensor of at most 3 dimensions"); return null; }
+    var oshape: int[4]; for (i in 0..idx->nd) { oshape[i] = idx->shape[i]; } oshape[idx->nd] = table->shape[1];
+    let o = kt_new(table->ctx, idx->nd + 1, &oshape[0]);
+    if (o == null) { return null; }
+    if (kg_gather_rows_f32(table->ctx, o->buf, table->buf, idx->buf, kt_numel(idx), table->shape[1], table->shape[0]) != 0) { kt_free(o); return null; }
+    return o;
+}

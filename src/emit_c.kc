@@ -1,0 +1,232 @@
+// emit_c.kc -- KGIR to C-like kernel source: OpenCL C (dialect 1) and the Metal Shading Language (dialect 2).
+// Author: Divyanshu Sinha (MIT License)
+import "ir.kc";
+
+const KG_C_OPENCL = 1;
+const KG_C_MSL = 2;
+
+fn kc_ty(t: int) -> *u8 {
+    if (t == KT_I32) { return "int"; }
+    if (t == KT_U32) { return "uint"; }
+    if (t == KT_F32) { return "float"; }
+    return "bool";
+}
+
+fn kc_name(s: *KgSb, p: *KgProg, id: int) {
+    let q = &p->ins[id];
+    if (q->op == K_BUF) { kg_sb_s(s, "b"); kg_sb_i(s, q->imm); }
+    else if (q->op == K_SHARED) { kg_sb_s(s, "sh"); kg_sb_i(s, q->imm); }
+    else if (q->op == K_VAR) { kg_sb_s(s, "v"); kg_sb_i(s, id); }
+    else { kg_sb_s(s, "t"); kg_sb_i(s, id); }
+}
+
+fn kc_hex(s: *KgSb, v: int) {
+    let d = "0123456789abcdef";
+    kg_sb_s(s, "0x");
+    var i = 28;
+    while (i >= 0) { kg_sb_c(s, d[(v >> i) & 15]); i = i - 4; }
+    kg_sb_c(s, 'u');
+}
+
+fn kc_const(s: *KgSb, q: *KgIns, dia: int) {
+    if (q->ty == KT_F32) {
+        kg_sb_s(s, dia == KG_C_MSL ? "as_type<float>(" : "as_float(");
+        kc_hex(s, q->imm);
+        kg_sb_c(s, ')');
+    } else if (q->ty == KT_U32) { kg_sb_i(s, q->imm); kg_sb_c(s, 'u'); }
+    else if (q->ty == KT_I32) {
+        if (q->imm == -2147483648) { kg_sb_s(s, "(-2147483647 - 1)"); }
+        else if (q->imm < 0) { kg_sb_c(s, '('); kg_sb_i(s, q->imm); kg_sb_c(s, ')'); }
+        else { kg_sb_i(s, q->imm); }
+    } else { kg_sb_s(s, q->imm != 0 ? "true" : "false"); }
+}
+
+fn kc_bin_sym(op: int) -> *u8 {
+    if (op == K_ADD) { return "+"; } if (op == K_SUB) { return "-"; } if (op == K_MUL) { return "*"; }
+    if (op == K_DIV) { return "/"; } if (op == K_REM) { return "%"; } if (op == K_AND) { return "&"; }
+    if (op == K_OR) { return "|"; } if (op == K_XOR) { return "^"; } if (op == K_SHL) { return "<<"; }
+    if (op == K_SHR) { return ">>"; } if (op == K_EQ) { return "=="; } if (op == K_NE) { return "!="; }
+    if (op == K_LT) { return "<"; } if (op == K_LE) { return "<="; } if (op == K_GT) { return ">"; }
+    if (op == K_GE) { return ">="; } if (op == K_LAND) { return "&&"; }
+    return "||";
+}
+
+fn kc_fn_name(op: int) -> *u8 {
+    return match (op) {
+        K_SQRT => "sqrt", K_RSQRT => "rsqrt", K_SIN => "sin", K_COS => "cos", K_TAN => "tan", K_EXP => "exp", K_LOG => "log",
+        K_EXP2 => "exp2", K_LOG2 => "log2", K_FLOOR => "floor", K_CEIL => "ceil", K_TRUNC => "trunc", K_ROUND => "round",
+        K_TANH => "tanh", K_ASIN => "asin", K_ACOS => "acos", K_ATAN => "atan", _ => "?"
+    };
+}
+
+fn kc_atomic_name(op: int, dia: int) -> *u8 {
+    if (dia == KG_C_MSL) {
+        return match (op) { K_ATOM_ADD => "atomic_fetch_add_explicit", K_ATOM_MIN => "atomic_fetch_min_explicit", K_ATOM_MAX => "atomic_fetch_max_explicit",
+            K_ATOM_AND => "atomic_fetch_and_explicit", K_ATOM_OR => "atomic_fetch_or_explicit", K_ATOM_XOR => "atomic_fetch_xor_explicit",
+            _ => "atomic_exchange_explicit" };
+    }
+    return match (op) { K_ATOM_ADD => "atomic_add", K_ATOM_MIN => "atomic_min", K_ATOM_MAX => "atomic_max", K_ATOM_AND => "atomic_and",
+        K_ATOM_OR => "atomic_or", K_ATOM_XOR => "atomic_xor", K_ATOM_XCHG => "atomic_xchg", _ => "atomic_cmpxchg" };
+}
+
+/// the pointer expression `&b0[idx]` cast for an atomic call
+fn kc_atomic_ptr(s: *KgSb, p: *KgProg, q: *KgIns, dia: int) {
+    let u = q->ty == KT_U32;
+    if (dia == KG_C_MSL) { kg_sb_s(s, u ? "(device atomic_uint*)&" : "(device atomic_int*)&"); }
+    else { kg_sb_s(s, u ? "(volatile __global uint*)&" : "(volatile __global int*)&"); }
+    kc_name(s, p, q->a); kg_sb_c(s, '['); kc_name(s, p, q->b); kg_sb_c(s, ']');
+}
+
+/// Source of the kernel; entry point name is `p->name`.
+fn kg_emit_c(p: *KgProg, dia: int) -> *u8 {
+    let s = kg_sb_new();
+    if (dia == KG_C_MSL) { kg_sb_s(s, "#include <metal_stdlib>\nusing namespace metal;\n\nkernel void "); }
+    else {
+        kg_sb_s(s, "static inline uint kg_ctz(uint x) { return x == 0u ? 32u : 31u - clz(x & (0u - x)); }\n\n");
+        kg_sb_s(s, "__kernel __attribute__((reqd_work_group_size("); kg_sb_i(s, p->lx); kg_sb_c(s, ','); kg_sb_i(s, p->ly); kg_sb_c(s, ','); kg_sb_i(s, p->lz); kg_sb_s(s, "))) void "); }
+    kg_sb_s(s, p->name); kg_sb_c(s, '(');
+    var first = true;
+    for (i in 0..p->nbuf) {
+        if (!first) { kg_sb_s(s, ", "); }
+        first = false;
+        if (dia == KG_C_MSL) {
+            kg_sb_s(s, p->buf_ro[i] != 0 ? "const device " : "device "); kg_sb_s(s, kc_ty(p->buf_ty[i])); kg_sb_s(s, "* b"); kg_sb_i(s, i);
+            kg_sb_s(s, " [[buffer("); kg_sb_i(s, i); kg_sb_s(s, ")]]");
+        } else {
+            kg_sb_s(s, p->buf_ro[i] != 0 ? "__global const " : "__global "); kg_sb_s(s, kc_ty(p->buf_ty[i])); kg_sb_s(s, "* b"); kg_sb_i(s, i);
+        }
+    }
+    for (i in 0..p->nsc) {
+        if (!first) { kg_sb_s(s, ", "); }
+        first = false;
+        if (dia == KG_C_MSL) {
+            kg_sb_s(s, "constant "); kg_sb_s(s, kc_ty(p->sc_ty[i])); kg_sb_s(s, "& s"); kg_sb_i(s, i);
+            kg_sb_s(s, " [[buffer("); kg_sb_i(s, p->nbuf + i); kg_sb_s(s, ")]]");
+        } else { kg_sb_s(s, kc_ty(p->sc_ty[i])); kg_sb_s(s, " s"); kg_sb_i(s, i); }
+    }
+    if (dia == KG_C_MSL) {
+        if (!first) { kg_sb_s(s, ",\n    "); }
+        kg_sb_s(s, "uint3 _gid [[thread_position_in_grid]], uint3 _lid [[thread_position_in_threadgroup]],\n    uint3 _grp [[threadgroup_position_in_grid]], uint3 _ngr [[threadgroups_per_grid]]");
+    }
+    kg_sb_s(s, ") {");
+    var depth = 1;
+    for (i in 0..p->nsh) {
+        kg_sb_nl(s, depth);
+        kg_sb_s(s, dia == KG_C_MSL ? "threadgroup " : "__local "); kg_sb_s(s, kc_ty(p->sh_ty[i])); kg_sb_s(s, " sh"); kg_sb_i(s, i);
+        kg_sb_c(s, '['); kg_sb_i(s, p->sh_len[i]); kg_sb_s(s, "];");
+    }
+    for (i in 0..p->n) {
+        let q = &p->ins[i];
+        let op = q->op;
+        if (op == K_BUF || op == K_SHARED) { continue; }
+        if (op == K_ELSE || op == K_ENDIF || op == K_ENDLOOP) { depth--; }
+        kg_sb_nl(s, depth);
+        if (op == K_IF) { kg_sb_s(s, "if ("); kc_name(s, p, q->a); kg_sb_s(s, ") {"); depth++; continue; }
+        if (op == K_ELSE) { kg_sb_s(s, "} else {"); depth++; continue; }
+        if (op == K_ENDIF || op == K_ENDLOOP) { kg_sb_c(s, '}'); continue; }
+        if (op == K_LOOP) { kg_sb_s(s, "for (;;) {"); depth++; continue; }
+        if (op == K_BREAKIF) { kg_sb_s(s, "if ("); kc_name(s, p, q->a); kg_sb_s(s, ") break;"); continue; }
+        if (op == K_RETIF) { kg_sb_s(s, "if ("); kc_name(s, p, q->a); kg_sb_s(s, ") return;"); continue; }
+        if (op == K_BARRIER) {
+            kg_sb_s(s, dia == KG_C_MSL ? "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);" : "barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);");
+            continue;
+        }
+        if (op == K_STORE || op == K_SSTORE) {
+            kc_name(s, p, q->a); kg_sb_c(s, '['); kc_name(s, p, q->b); kg_sb_s(s, "] = "); kc_name(s, p, q->c); kg_sb_c(s, ';');
+            continue;
+        }
+        if (op == K_SET) { kc_name(s, p, q->a); kg_sb_s(s, " = "); kc_name(s, p, q->b); kg_sb_c(s, ';'); continue; }
+        if (op == K_VAR) { kg_sb_s(s, kc_ty(q->ty)); kg_sb_s(s, " v"); kg_sb_i(s, i); kg_sb_s(s, " = "); kc_name(s, p, q->a); kg_sb_c(s, ';'); continue; }
+        if (op == K_ATOM_CAS && dia == KG_C_MSL) {
+            kg_sb_s(s, kc_ty(q->ty)); kg_sb_s(s, " t"); kg_sb_i(s, i); kg_sb_s(s, "; { ");
+            kg_sb_s(s, kc_ty(q->ty)); kg_sb_s(s, " e; bool ok; do { e = "); kc_name(s, p, q->c);
+            kg_sb_s(s, "; ok = atomic_compare_exchange_weak_explicit("); kc_atomic_ptr(s, p, q, dia); kg_sb_s(s, ", &e, "); kc_name(s, p, q->d);
+            kg_sb_s(s, ", memory_order_relaxed, memory_order_relaxed); } while (!ok && e == "); kc_name(s, p, q->c); kg_sb_s(s, "); t"); kg_sb_i(s, i); kg_sb_s(s, " = e; }");
+            continue;
+        }
+        // every other instruction defines a value:  T t<i> = <expr>;
+        kg_sb_s(s, kc_ty(q->ty)); kg_sb_s(s, " t"); kg_sb_i(s, i); kg_sb_s(s, " = ");
+        if (op == K_CONST) { kc_const(s, q, dia); }
+        else if (op == K_PARAM) { kg_sb_s(s, "s"); kg_sb_i(s, q->imm); }
+        else if (op == K_BUILTIN) {
+            let k = q->imm;
+            let dim = k % 3;
+            if (dia == KG_C_MSL) {
+                kg_sb_s(s, k < KB_LID ? "_gid[" : (k < KB_GROUP ? "_lid[" : (k < KB_NGROUPS ? "_grp[" : "_ngr[")));
+                kg_sb_i(s, dim); kg_sb_c(s, ']');
+            } else {
+                kg_sb_s(s, "(uint)");
+                kg_sb_s(s, k < KB_LID ? "get_global_id(" : (k < KB_GROUP ? "get_local_id(" : (k < KB_NGROUPS ? "get_group_id(" : "get_num_groups(")));
+                kg_sb_i(s, dim); kg_sb_c(s, ')');
+            }
+        }
+        else if (op == K_GET) { kc_name(s, p, q->a); }
+        else if (op >= K_ADD && op <= K_SHR) {
+            let isf = q->ty == KT_F32;
+            if (op == K_MIN || op == K_MAX) {
+                kg_sb_s(s, isf ? (op == K_MIN ? "fmin(" : "fmax(") : (op == K_MIN ? "min(" : "max("));
+                kc_name(s, p, q->a); kg_sb_s(s, ", "); kc_name(s, p, q->b); kg_sb_c(s, ')');
+            } else if (op == K_REM && isf) {
+                kg_sb_s(s, "fmod("); kc_name(s, p, q->a); kg_sb_s(s, ", "); kc_name(s, p, q->b); kg_sb_c(s, ')');
+            } else if (op == K_SHL || op == K_SHR) {
+                kg_sb_c(s, '('); kc_name(s, p, q->a); kg_sb_c(s, ' '); kg_sb_s(s, kc_bin_sym(op)); kg_sb_s(s, " (");
+                kc_name(s, p, q->b); kg_sb_s(s, " & 31))");
+            } else {
+                kg_sb_c(s, '('); kc_name(s, p, q->a); kg_sb_c(s, ' '); kg_sb_s(s, kc_bin_sym(op)); kg_sb_c(s, ' '); kc_name(s, p, q->b); kg_sb_c(s, ')');
+            }
+        }
+        else if ((op >= K_EQ && op <= K_GE) || op == K_LAND || op == K_LOR) {
+            kg_sb_c(s, '('); kc_name(s, p, q->a); kg_sb_c(s, ' '); kg_sb_s(s, kc_bin_sym(op)); kg_sb_c(s, ' '); kc_name(s, p, q->b); kg_sb_c(s, ')');
+        }
+        else if (op == K_NEG) { kg_sb_s(s, "(-"); kc_name(s, p, q->a); kg_sb_c(s, ')'); }
+        else if (op == K_NOT) { kg_sb_s(s, "(~"); kc_name(s, p, q->a); kg_sb_c(s, ')'); }
+        else if (op == K_LNOT) { kg_sb_s(s, "(!"); kc_name(s, p, q->a); kg_sb_c(s, ')'); }
+        else if (op == K_ABS) {
+            if (q->ty == KT_F32) { kg_sb_s(s, "fabs("); kc_name(s, p, q->a); kg_sb_c(s, ')'); }
+            else if (q->ty == KT_U32) { kc_name(s, p, q->a); }
+            else { kg_sb_s(s, "(int)abs("); kc_name(s, p, q->a); kg_sb_c(s, ')'); }
+        }
+        else if (op == K_CAST) {
+            let ft = p->ins[q->a].ty;
+            if (q->ty == KT_BOOL) { kg_sb_c(s, '('); kc_name(s, p, q->a); kg_sb_s(s, ft == KT_F32 ? " != 0.0f)" : " != 0)"); }
+            else if (ft == KT_BOOL) { kg_sb_c(s, '('); kc_name(s, p, q->a); kg_sb_s(s, q->ty == KT_F32 ? " ? 1.0f : 0.0f)" : " ? 1 : 0)"); }
+            else { kg_sb_c(s, '('); kg_sb_s(s, kc_ty(q->ty)); kg_sb_s(s, ")("); kc_name(s, p, q->a); kg_sb_c(s, ')'); }
+        }
+        else if (op == K_SELECT) {
+            kg_sb_c(s, '('); kc_name(s, p, q->a); kg_sb_s(s, " ? "); kc_name(s, p, q->b); kg_sb_s(s, " : "); kc_name(s, p, q->c); kg_sb_c(s, ')');
+        }
+        else if (op == K_BITCAST) {
+            let ft = p->ins[q->a].ty;
+            if (dia == KG_C_MSL) { kg_sb_s(s, "as_type<"); kg_sb_s(s, kc_ty(q->ty)); kg_sb_s(s, ">("); kc_name(s, p, q->a); kg_sb_c(s, ')'); }
+            else { kg_sb_s(s, q->ty == KT_F32 ? "as_float(" : (q->ty == KT_U32 ? "as_uint(" : "as_int(")); kc_name(s, p, q->a); kg_sb_c(s, ')'); }
+        }
+        else if (op == K_POPC || op == K_CLZ) { kg_sb_s(s, op == K_POPC ? "popcount(" : "clz("); kc_name(s, p, q->a); kg_sb_c(s, ')'); }
+        else if (op == K_CTZ) {
+            if (dia == KG_C_MSL) { kg_sb_s(s, "ctz("); kc_name(s, p, q->a); kg_sb_c(s, ')'); }
+            else { kg_sb_s(s, q->ty == KT_I32 ? "(int)kg_ctz((uint)" : "kg_ctz("); kc_name(s, p, q->a); kg_sb_c(s, ')'); }
+        }
+        else if (op == K_SINH || op == K_COSH || op == K_SIGN) { kg_sb_s(s, op == K_SINH ? "sinh(" : (op == K_COSH ? "cosh(" : "sign(")); kc_name(s, p, q->a); kg_sb_c(s, ')'); }
+        else if (op == K_FRACT) {
+            kg_sb_s(s, dia == KG_C_MSL ? "min(" : "fmin("); kc_name(s, p, q->a); kg_sb_s(s, " - floor("); kc_name(s, p, q->a);
+            kg_sb_s(s, dia == KG_C_MSL ? "), as_type<float>(0x3f7fffffu))" : "), as_float(0x3f7fffffu))");
+        }
+        else if (op == K_ISNAN) { kg_sb_c(s, '('); kc_name(s, p, q->a); kg_sb_s(s, " != "); kc_name(s, p, q->a); kg_sb_c(s, ')'); }
+        else if (op == K_ISINF) { kg_sb_s(s, "(fabs("); kc_name(s, p, q->a); kg_sb_s(s, ") > 3.4028234663852886e38f)"); }
+        else if (op >= K_SQRT && op <= K_ATAN) { kg_sb_s(s, kc_fn_name(op)); kg_sb_c(s, '('); kc_name(s, p, q->a); kg_sb_c(s, ')'); }
+        else if (op == K_POW || op == K_ATAN2) {
+            kg_sb_s(s, op == K_POW ? "pow(" : "atan2("); kc_name(s, p, q->a); kg_sb_s(s, ", "); kc_name(s, p, q->b); kg_sb_c(s, ')');
+        }
+        else if (op == K_FMA) { kg_sb_s(s, "fma("); kc_name(s, p, q->a); kg_sb_s(s, ", "); kc_name(s, p, q->b); kg_sb_s(s, ", "); kc_name(s, p, q->c); kg_sb_c(s, ')'); }
+        else if (op == K_LOAD || op == K_SLOAD) { kc_name(s, p, q->a); kg_sb_c(s, '['); kc_name(s, p, q->b); kg_sb_c(s, ']'); }
+        else if (op >= K_ATOM_ADD && op <= K_ATOM_CAS) {
+            kg_sb_s(s, kc_atomic_name(op, dia)); kg_sb_c(s, '('); kc_atomic_ptr(s, p, q, dia); kg_sb_s(s, ", "); kc_name(s, p, q->c);
+            if (op == K_ATOM_CAS) { kg_sb_s(s, ", "); kc_name(s, p, q->d); }
+            if (dia == KG_C_MSL) { kg_sb_s(s, ", memory_order_relaxed"); }
+            kg_sb_c(s, ')');
+        }
+        else { kg_sb_s(s, "0"); }
+        kg_sb_c(s, ';');
+    }
+    kg_sb_s(s, "\n}\n");
+    return kg_sb_str(s);
+}

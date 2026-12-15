@@ -1,0 +1,92 @@
+// The runtime: buffers, copies, partial reads/writes, folded launches, argument checks, the CPU validator, ordering.
+import "common.kc";
+
+fn setter() -> *KgProg {
+    let p = kb_new("t_set");
+    let o = kb_buf(p, KT_U32, 0); let n = kb_scalar(p, KT_U32); let m = kb_scalar(p, KT_U32);
+    let i = kb_gid_linear(p);
+    kb_return_if(p, kb_ge(p, i, n));
+    kb_store(p, o, i, kb_mul(p, i, m));
+    kb_finish(p);
+    return p;
+}
+fn accum() -> *KgProg {                       // o[i] = o[i] + a[i]  (reads what the previous launch wrote)
+    let p = kb_new("t_acc");
+    let o = kb_buf(p, KT_U32, 0); let a = kb_buf(p, KT_U32, 1); let n = kb_scalar(p, KT_U32);
+    let i = kb_gid_linear(p);
+    kb_return_if(p, kb_ge(p, i, n));
+    kb_store(p, o, i, kb_add(p, kb_load(p, o, i), kb_load(p, a, i)));
+    kb_finish(p);
+    return p;
+}
+fn oob_kernel() -> *KgProg {
+    let p = kb_new("t_oob");
+    let o = kb_buf(p, KT_U32, 0);
+    let i = kb_gid(p, 0);
+    kb_store(p, o, kb_add(p, i, kb_u32(p, 1000000)), kb_u32(p, 7));
+    kb_finish(p);
+    return p;
+}
+
+fn main() -> int {
+    let ps = setter(); let pa = accum();
+    for (d in 0..kg_device_count()) {
+        let ctx = kg_open(d);
+        if (ctx == null) { t_check("open", false); continue; }
+        println("==", kg_describe(ctx));
+        // a launch large enough to need a folded grid on devices that limit work-groups to 65535 per dimension
+        let n = 4000000;
+        let b = kg_buffer(ctx, n * 4);
+        let ks = kg_kernel(ctx, ps);
+        var a = kg_args(); kg_arg_buf(a, b); kg_arg_u32(a, n); kg_arg_u32(a, 3);
+        t_check("large 1D launch", kg_launch_1d(ctx, ks, a, n) == 0);
+        let h = alloc(n * 4) as *u32;
+        kg_read(b, 0, h as *u8, n * 4);
+        var bad = 0; for (i in 0..n) { if (h[i] != (i * 3) & 0xFFFFFFFF) { bad++; } }
+        t_check("every element of the large launch is right", bad == 0);
+        // partial read and write at an offset
+        let v = alloc(16) as *u32; v[0] = 11; v[1] = 22; v[2] = 33; v[3] = 44;
+        kg_write(b, 4 * 100, v as *u8, 16);
+        let w = alloc(16) as *u32; kg_read(b, 4 * 101, w as *u8, 8);
+        t_check("partial write and read at an offset", w[0] == 22 && w[1] == 33);
+        // copy and zero
+        let c = kg_buffer(ctx, 64);
+        kg_copy(c, 0, b, 4 * 100, 16);
+        let w2 = alloc(16) as *u32; kg_read(c, 0, w2 as *u8, 16);
+        t_check("buffer to buffer copy", w2[0] == 11 && w2[3] == 44);
+        kg_zero_range(c, 4, 8);
+        kg_read(c, 0, w2 as *u8, 16);
+        t_check("zeroing a range", w2[0] == 11 && w2[1] == 0 && w2[2] == 0 && w2[3] == 44);
+        t_check("a new buffer starts zeroed", (h[0] == 0) && kg_buffer(ctx, 32) != null);
+        // two launches in a row on the same buffer: the second must see the first's writes
+        let x = kg_buffer(ctx, 4096 * 4); let y = kg_buffer(ctx, 4096 * 4);
+        a = kg_args(); kg_arg_buf(a, x); kg_arg_u32(a, 4096); kg_arg_u32(a, 1); kg_launch_1d(ctx, ks, a, 4096);
+        a = kg_args(); kg_arg_buf(a, y); kg_arg_u32(a, 4096); kg_arg_u32(a, 2); kg_launch_1d(ctx, ks, a, 4096);
+        let kacc = kg_kernel(ctx, pa);
+        a = kg_args(); kg_arg_buf(a, x); kg_arg_buf(a, y); kg_arg_u32(a, 4096); kg_launch_1d(ctx, kacc, a, 4096);
+        kg_launch_1d(ctx, kacc, a, 4096);
+        let hx = alloc(4096 * 4) as *u32; kg_read(x, 0, hx as *u8, 4096 * 4);
+        bad = 0; for (i in 0..4096) { if (hx[i] != i + 2 * (i * 2)) { bad++; } }
+        t_check("dependent launches run in order", bad == 0);
+        // argument checking
+        kg_clear_error();
+        a = kg_args(); kg_arg_buf(a, x); kg_arg_u32(a, 1);
+        t_check("wrong argument count is refused", kg_launch(ctx, kacc, a, 1, 1, 1) != 0 && kg_error()[0] != 0);
+        kg_clear_error();
+        a = kg_args(); kg_arg_buf(a, x); kg_arg_buf(a, y); kg_arg_f32(a, 1.0);
+        t_check("wrong scalar type is refused", kg_launch(ctx, kacc, a, 1, 1, 1) != 0 && kg_error()[0] != 0);
+        kg_clear_error();
+        t_check("write past the end is refused", kg_write(c, 60, v as *u8, 16) != 0 && kg_error()[0] != 0);
+        // the CPU device validates memory accesses
+        if (d == 0) {
+            let ko = kg_kernel(ctx, oob_kernel());
+            let ob = kg_buffer(ctx, 64);
+            a = kg_args(); kg_arg_buf(a, ob);
+            kg_clear_error();
+            kg_launch(ctx, ko, a, 1, 1, 1);
+            t_check("the CPU device reports out-of-range stores", ctx->oob > 0 && kg_error()[0] != 0);
+        }
+        kg_close(ctx);
+    }
+    return t_done();
+}

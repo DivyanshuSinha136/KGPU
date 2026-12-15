@@ -1,0 +1,187 @@
+// mtl.kc -- the Metal backend (macOS).
+//
+// Metal is an Objective-C API; kgpu talks to it through the Objective-C runtime (objc_getClass, sel_registerName, objc_msgSend)
+// loaded at run time, so no Objective-C compiler or header is involved.  Kernels are translated to the Metal Shading Language
+// (emit_c.kc) and compiled by the system's Metal compiler.  Buffers use shared storage, so reads and writes are plain memory copies
+// once the GPU is idle.
+//
+// NOT RUN ON REAL HARDWARE: this backend was written from Apple's documented API and ABI and compile-checked with kcs for the
+// macOS target; the OpenCL backend (OpenCL.framework) is the one verified against a real driver.  Please report what fails.
+// Author: Divyanshu Sinha (MIT License)
+import "types.kc";
+import "sys.kc";
+import "emit_c.kc";
+
+var mt_tried: int; var mt_ok: int;
+var mt_msg: int; var mt_getClass: int; var mt_sel: int; var mt_createDefault: int; var mt_copyAll: int;
+var mt_cls_string: int; var mt_cls_pool: int;
+
+struct MtC { dev: int, queue: int, cmd: int }
+
+fn mt_send(obj: int, sel: *u8, a: int, b: int, c: int, d: int) -> int {
+    return callp(mt_msg, obj, callp(mt_sel, sel), a, b, c, d);
+}
+fn mt_send0(obj: int, sel: *u8) -> int { return callp(mt_msg, obj, callp(mt_sel, sel)); }
+
+fn mt_load() -> bool {
+    if (mt_tried != 0) { return mt_ok != 0; }
+    mt_tried = 1;
+    let objc = kg_dl_open("/usr/lib/libobjc.A.dylib|libobjc.dylib");
+    if (objc == 0) { return false; }
+    mt_msg = kg_dl_sym(objc, "objc_msgSend"); mt_getClass = kg_dl_sym(objc, "objc_getClass"); mt_sel = kg_dl_sym(objc, "sel_registerName");
+    kg_dl_open("/System/Library/Frameworks/Foundation.framework/Foundation");
+    let metal = kg_dl_open("/System/Library/Frameworks/Metal.framework/Metal");
+    if (metal == 0 || mt_msg == 0 || mt_getClass == 0 || mt_sel == 0) { return false; }
+    mt_createDefault = kg_dl_sym(metal, "MTLCreateSystemDefaultDevice");
+    mt_copyAll = kg_dl_sym(metal, "MTLCopyAllDevices");
+    if (mt_createDefault == 0) { return false; }
+    mt_cls_string = callp(mt_getClass, "NSString");
+    mt_cls_pool = callp(mt_getClass, "NSAutoreleasePool");
+    // one autorelease pool for the life of the process: objects returned autoreleased by Metal (command buffers) stay valid
+    if (mt_cls_pool != 0) { mt_send0(mt_send0(mt_cls_pool, "alloc"), "init"); }
+    mt_ok = 1;
+    return true;
+}
+
+fn mt_utf8(nsstr: int) -> *u8 {
+    if (nsstr == 0) { return ""; }
+    return mt_send0(nsstr, "UTF8String") as *u8;
+}
+fn mt_nsstring(s: *u8) -> int { return mt_send(mt_cls_string, "stringWithUTF8String:", s as int, 0, 0, 0); }
+
+fn mt_fill(d: *KgDevice, dev: int, idx: int) {
+    d->h0 = dev; d->local_index = idx;
+    kg_dev_name(d, mt_utf8(mt_send0(dev, "name")));
+    let unified = (mt_send0(dev, "hasUnifiedMemory") & 0xFF) != 0;
+    let low = (mt_send0(dev, "isLowPower") & 0xFF) != 0;
+    d->kind = (unified || low) ? KG_DEV_INTEGRATED : KG_DEV_DISCRETE;
+    d->max_invocations = 1024; d->max_size[0] = 1024; d->max_size[1] = 1024; d->max_size[2] = 1024;
+    for (k in 0..3) { d->max_groups[k] = 65535; }
+    d->shared_bytes = mt_send0(dev, "maxThreadgroupMemoryLength");
+    if (d->shared_bytes < 16384) { d->shared_bytes = 16384; }
+    d->mem_bytes = mt_send0(dev, "recommendedMaxWorkingSetSize");
+    d->subgroup = 1;
+}
+
+fn mt_enumerate() -> int {
+    if (!mt_load()) { return 0; }
+    var added = 0;
+    if (mt_copyAll != 0) {
+        let arr = callp(mt_copyAll);
+        let n = arr != 0 ? mt_send0(arr, "count") : 0;
+        for (i in 0..n) {
+            let dev = mt_send(arr, "objectAtIndex:", i, 0, 0, 0);
+            let d = kg_dev_add(KG_BE_METAL);
+            if (d == null) { break; }
+            mt_fill(d, dev, added);
+            added++;
+        }
+    }
+    if (added == 0) {
+        let dev = callp(mt_createDefault);
+        if (dev != 0) {
+            let d = kg_dev_add(KG_BE_METAL);
+            if (d != null) { mt_fill(d, dev, 0); added = 1; }
+        }
+    }
+    return added;
+}
+
+fn mt_open(ctx: *KgCtx) -> int {
+    let c = alloc(sizeof(MtC)) as *MtC;
+    c->dev = ctx->dev->h0;
+    c->queue = mt_send0(c->dev, "newCommandQueue");
+    if (c->queue == 0) { kg_set_error("metal: newCommandQueue failed"); free(c as *u8); return -1; }
+    ctx->impl = c as int;
+    return 0;
+}
+
+fn mt_sync(ctx: *KgCtx) -> int {
+    let c = ctx->impl as *MtC;
+    if (c->cmd == 0) { return 0; }
+    mt_send0(c->cmd, "commit");
+    mt_send0(c->cmd, "waitUntilCompleted");
+    let st = mt_send0(c->cmd, "status");
+    c->cmd = 0;
+    if (st == 5) { kg_set_error("metal: the command buffer failed"); return -1; }
+    return 0;
+}
+fn mt_close(ctx: *KgCtx) { free(ctx->impl as *u8); }
+
+fn mt_buf_new(ctx: *KgCtx, b: *KgBuf) -> int {
+    let c = ctx->impl as *MtC;
+    let m = mt_send(c->dev, "newBufferWithLength:options:", b->bytes, 0, 0, 0);
+    if (m == 0) { kg_set_error("metal: newBufferWithLength failed (out of memory?)"); return -1; }
+    b->impl = m;
+    b->host = mt_send0(m, "contents") as *u8;
+    memset(b->host, 0, b->bytes);
+    return 0;
+}
+fn mt_buf_free(ctx: *KgCtx, b: *KgBuf) { mt_sync(ctx); mt_send0(b->impl, "release"); }
+fn mt_buf_write(ctx: *KgCtx, b: *KgBuf, off: int, src: *u8, n: int) -> int { mt_sync(ctx); memcpy(b->host + off, src, n); return 0; }
+fn mt_buf_read(ctx: *KgCtx, b: *KgBuf, off: int, dst: *u8, n: int) -> int { mt_sync(ctx); memcpy(dst, b->host + off, n); return 0; }
+fn mt_buf_copy(ctx: *KgCtx, d: *KgBuf, doff: int, s: *KgBuf, soff: int, n: int) -> int { mt_sync(ctx); memmove(d->host + doff, s->host + soff, n); return 0; }
+fn mt_buf_zero(ctx: *KgCtx, b: *KgBuf, off: int, n: int) -> int { mt_sync(ctx); memset(b->host + off, 0, n); return 0; }
+
+fn mt_kernel_new(ctx: *KgCtx, k: *KgKernel) -> int {
+    let c = ctx->impl as *MtC;
+    let p = k->prog;
+    let src = kg_emit_c(p, KG_C_MSL);
+    let err = alloc(16);
+    let lib = mt_send(c->dev, "newLibraryWithSource:options:error:", mt_nsstring(src), 0, err as int, 0);
+    if (lib == 0) {
+        let e = kg_r64(err, 0);
+        kg_set_error(e != 0 ? mt_utf8(mt_send0(e, "localizedDescription")) : "metal: the kernel did not compile");
+        if (kg_verbose != 0) { eprintf("--- kernel source ---\n%s\n", src); }
+        free(err); free(src);
+        return -1;
+    }
+    let fnobj = mt_send(lib, "newFunctionWithName:", mt_nsstring(p->name), 0, 0, 0);
+    if (fnobj == 0) { kg_set_error("metal: the kernel function is missing"); free(err); free(src); return -1; }
+    kg_w64(err, 0, 0);
+    let pso = mt_send(c->dev, "newComputePipelineStateWithFunction:error:", fnobj, err as int, 0, 0);
+    if (pso == 0) {
+        let e = kg_r64(err, 0);
+        kg_set_error(e != 0 ? mt_utf8(mt_send0(e, "localizedDescription")) : "metal: pipeline creation failed");
+        free(err); free(src);
+        return -1;
+    }
+    k->impl = pso; k->impl2 = fnobj; k->impl3 = lib;
+    free(err); free(src);
+    return 0;
+}
+fn mt_kernel_free(ctx: *KgCtx, k: *KgKernel) {
+    mt_sync(ctx);
+    mt_send0(k->impl, "release"); mt_send0(k->impl2, "release"); mt_send0(k->impl3, "release");
+}
+
+fn mt_launch(ctx: *KgCtx, k: *KgKernel, a: *KgArgs, gx: int, gy: int, gz: int) -> int {
+    let c = ctx->impl as *MtC;
+    let p = k->prog;
+    if (c->cmd == 0) { c->cmd = mt_send0(c->queue, "commandBuffer"); }
+    let enc = mt_send0(c->cmd, "computeCommandEncoder");
+    mt_send(enc, "setComputePipelineState:", k->impl, 0, 0, 0);
+    for (i in 0..p->nbuf) { mt_send(enc, "setBuffer:offset:atIndex:", (a->bufs[i] as *KgBuf)->impl, 0, i, 0); }
+    let tmp = alloc(16);
+    for (i in 0..p->nsc) {
+        kg_w32(tmp, 0, a->sc[i]);
+        mt_send(enc, "setBytes:length:atIndex:", tmp as int, 4, p->nbuf + i, 0);
+    }
+    free(tmp);
+    // dispatchThreadgroups:(MTLSize)threadgroups threadsPerThreadgroup:(MTLSize)local -- two 24-byte structs travel on the stack
+    // (System V class MEMORY), so the four spare register slots are padded and the six words follow
+    callp(mt_msg, enc, callp(mt_sel, "dispatchThreadgroups:threadsPerThreadgroup:"), 0, 0, 0, 0, gx, gy, gz, p->lx, p->ly, p->lz);
+    mt_send0(enc, "endEncoding");
+    return 0;
+}
+
+var kg_mtl_backend_obj: KgBackend;
+fn kg_mtl_backend() -> *KgBackend {
+    let b = &kg_mtl_backend_obj;
+    b->id = KG_BE_METAL; b->name = "metal";
+    b->enumerate = mt_enumerate; b->open = mt_open; b->close = mt_close;
+    b->buf_new = mt_buf_new; b->buf_free = mt_buf_free; b->buf_write = mt_buf_write; b->buf_read = mt_buf_read;
+    b->buf_copy = mt_buf_copy; b->buf_zero = mt_buf_zero;
+    b->kernel_new = mt_kernel_new; b->kernel_free = mt_kernel_free; b->launch = mt_launch; b->sync = mt_sync;
+    return b;
+}

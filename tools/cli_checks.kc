@@ -1,0 +1,473 @@
+// cli_checks.kc -- the correctness checks behind `kgpu selftest`, `kgpu fuzz` and `kgpu compare`: every check runs real kernels on a device
+// and compares with a host computation.  A check returns the number of wrong results (0 = pass).
+// Author: Divyanshu Sinha (MIT License)
+import "../kgpu.kc";
+
+var ck_state: int = 88172645;
+fn ck_seed(s: int) { ck_state = (s * 2654435761 + 12345) & 0x7FFFFFFF; if (ck_state == 0) { ck_state = 1; } }
+fn ck_rand() -> int { ck_state = (ck_state * 1103515245 + 12345) & 0x7FFFFFFF; return ck_state >> 8; }
+fn ck_rf() -> float { return (ck_rand() % 2000) as float / 1000.0 - 1.0; }
+fn ck_tanh(x: float) -> float { let e = exp(2.0 * x); return (e - 1.0) / (e + 1.0); }
+fn ck_near(a: float, b: float, tol: float) -> bool {
+    if (a != a || b != b) { return a != a && b != b; }
+    if (a == b) { return true; }                       // equal, including +inf == +inf
+    var d = a - b; if (d < 0.0) { d = 0.0 - d; }
+    var m = b < 0.0 ? 0.0 - b : b; if (m < 1.0) { m = 1.0; }
+    return d <= tol * m;
+}
+fn ck_hf(n: int) -> *f32 { let h = alloc(n * 4 + 8) as *f32; for (i in 0..n) { h[i] = ck_rf(); } return h; }
+fn ck_up(ctx: *KgCtx, h: *f32, n: int) -> *KgBuf { return kg_buffer_from(ctx, h as *u8, n); }
+fn ck_down(b: *KgBuf, n: int) -> *f32 { let h = alloc(n * 4 + 8) as *f32; kg_read(b, 0, h as *u8, n * 4); return h; }
+fn ck_is_cpu(ctx: *KgCtx) -> bool { return ctx->dev->backend == KG_BE_CPU; }
+/// the number of elements of a pair of arrays that differ by more than tol (relative to max(1, |b|))
+fn ck_diff(a: *f32, b: *f32, n: int, tol: float) -> int { var bad = 0; for (i in 0..n) { if (!ck_near(a[i], b[i], tol)) { bad++; } } return bad; }
+
+const CK_COUNT = 13;
+fn ck_name(id: int) -> *u8 {
+    return match (id) {
+        0 => "buffers", 1 => "elementwise", 2 => "reductions", 3 => "scan", 4 => "gemm", 5 => "sort", 6 => "compaction",
+        7 => "random", 8 => "fft", 9 => "nn", 10 => "tensor", 11 => "atomics", _ => "allops"
+    };
+}
+fn ck_what(id: int) -> *u8 {
+    return match (id) {
+        0 => "copies, partial reads/writes, zeroing, a large buffer round trip",
+        1 => "axpy, unary and binary operations, fill",
+        2 => "f32/u32/i32 sum, min, max, dot, argmax",
+        3 => "inclusive and exclusive scans over several lengths",
+        4 => "tiled GEMM: transposes, batches, bias, activation, beta, matmul autotune",
+        5 => "f32/i32/u32 sort, key-value sort, argsort",
+        6 => "stream compaction order and count",
+        7 => "counter-based random numbers: bit-identical to the CPU device",
+        8 => "FFT against a direct DFT and an inverse round trip",
+        9 => "softmax, layer norm, attention, convolution, pooling",
+        10 => "broadcasting, batched matmul, transpose, reductions",
+        11 => "atomic histogram",
+        _ => "one kernel using every KGIR operation, against the CPU reference"
+    };
+}
+
+// ---- one GEMM case against the host (also the unit of the fuzzer)
+fn ck_gemm_case(ctx: *KgCtx, m: int, n: int, k: int, ta: int, tb: int, batch: int, bias: int, act: int, alpha: float, beta: float) -> int {
+    let na = m * k * batch; let nb = k * n * batch; let nc = m * n * batch;
+    let ha = ck_hf(na); let hb = ck_hf(nb); let hc = ck_hf(nc); let hbias = ck_hf(n);
+    let a = ck_up(ctx, ha, na); let b = ck_up(ctx, hb, nb); let c = ck_up(ctx, hc, nc); let bb = ck_up(ctx, hbias, n);
+    var g: KgGemm; kg_gemm_init(&g);
+    g.m = m; g.n = n; g.k = k; g.a = a; g.b = b; g.c = c; g.ta = ta; g.tb = tb; g.alpha = alpha; g.beta = beta; g.act = act;
+    if (bias != 0) { g.bias = bb; }
+    g.batch = batch; g.a_bs = m * k; g.b_bs = k * n; g.c_bs = m * n;
+    var bad = 0;
+    if (kg_gemm(ctx, &g) != 0) { bad = 1; }
+    else {
+        let out = ck_down(c, nc);
+        for (z in 0..batch) { for (r in 0..m) { for (q in 0..n) {
+            var s = 0.0;
+            for (t in 0..k) {
+                let av = ta != 0 ? ha[z * m * k + t * m + r] : ha[z * m * k + r * k + t];
+                let bv = tb != 0 ? hb[z * k * n + q * k + t] : hb[z * k * n + t * n + q];
+                s += av * bv;
+            }
+            var v = alpha * s + beta * hc[z * m * n + r * n + q];
+            if (bias != 0) { v += hbias[q]; }
+            if (act == 1 && v < 0.0) { v = 0.0; }
+            else if (act == 2) { v = 0.5 * v * (1.0 + ck_tanh(0.7978845608028654 * (v + 0.044715 * v * v * v))); }
+            if (!ck_near(out[z * m * n + r * n + q], v, 2e-3)) { bad++; }
+        } } }
+        free(out as *u8);
+    }
+    free(ha as *u8); free(hb as *u8); free(hc as *u8); free(hbias as *u8);
+    kg_buffer_free(a); kg_buffer_free(b); kg_buffer_free(c); kg_buffer_free(bb);
+    return bad;
+}
+fn ck_sort_case(ctx: *KgCtx, n: int, kind: int) -> int {      // kind 0 f32, 1 i32, 2 u32, 3 pairs, 4 argsort
+    let hk = alloc(n * 4 + 8) as *u32; let hv = alloc(n * 4 + 8) as *u32;
+    for (i in 0..n) {
+        if (kind == 0 || kind >= 3) { hk[i] = kg_f32bits(((ck_rand() % 20001) as float - 10000.0) * 0.25); }
+        else if (kind == 1) { hk[i] = (ck_rand() % 61 - 30) as u32; } else { hk[i] = (ck_rand() * 4093) as u32; }
+        hv[i] = i as u32;
+    }
+    let bk = kg_buffer_from(ctx, hk as *u8, n); let bv = kg_buffer_from(ctx, hv as *u8, n);
+    var bad = 0; var r = 0;
+    if (kind == 0) { r = kg_sort_f32(ctx, bk, n); } else if (kind == 1) { r = kg_sort_i32(ctx, bk, n); } else if (kind == 2) { r = kg_sort_u32(ctx, bk, n); }
+    else if (kind == 3) { r = kg_sort_pairs_f32(ctx, bk, bv, n); } else { r = kg_argsort_f32(ctx, bv, bk, n); }
+    if (r != 0) { bad = 1; }
+    else {
+        let ok = alloc(n * 4 + 8) as *u32; let ov = alloc(n * 4 + 8) as *u32; kg_read(bk, 0, ok as *u8, n * 4); kg_read(bv, 0, ov as *u8, n * 4);
+        let seen = alloc(n * 4 + 8) as *u32;
+        for (i in 0..n) {
+            if (kind == 0 || kind == 3) { if (i > 0 && kg_bitsf32(ok[i - 1]) > kg_bitsf32(ok[i])) { bad++; } }
+            else if (kind == 1) { if (i > 0 && kg_s32(ok[i - 1] as int) > kg_s32(ok[i] as int)) { bad++; } }
+            else if (kind == 2) { if (i > 0 && ok[i - 1] > ok[i]) { bad++; } }
+            if (kind == 3) { if (hk[ov[i]] != ok[i]) { bad++; } }
+            if (kind == 4) {
+                if (ov[i] >= n || seen[ov[i]] != 0) { bad++; } else { seen[ov[i]] = 1; }
+                if (i > 0 && ov[i] < n && ov[i - 1] < n && kg_bitsf32(hk[ov[i - 1]]) > kg_bitsf32(hk[ov[i]])) { bad++; }
+            }
+        }
+        if (kind < 3) {          // same multiset: compare sums of bit patterns
+            var s1 = 0; var s2 = 0; for (i in 0..n) { s1 += hk[i]; s2 += ok[i]; } if (s1 != s2) { bad++; }
+        }
+        free(ok as *u8); free(ov as *u8); free(seen as *u8);
+    }
+    free(hk as *u8); free(hv as *u8); kg_buffer_free(bk); kg_buffer_free(bv);
+    return bad;
+}
+fn ck_scan_case(ctx: *KgCtx, n: int, excl: int) -> int {
+    let h = alloc(n * 4 + 8) as *u32; for (i in 0..n) { h[i] = (ck_rand() % 7) as u32; }
+    let b = kg_buffer_from(ctx, h as *u8, n); let o = kg_buffer(ctx, n * 4);
+    var r = excl != 0 ? kg_scan_ex_u32(ctx, o, b, n) : kg_scan_u32(ctx, o, b, n);
+    var bad = r != 0 ? 1 : 0;
+    if (r == 0) {
+        let g = alloc(n * 4 + 8) as *u32; kg_read(o, 0, g as *u8, n * 4);
+        var acc = 0;
+        for (i in 0..n) { if (excl != 0) { if (g[i] != acc) { bad++; } acc += h[i]; } else { acc += h[i]; if (g[i] != acc) { bad++; } } }
+        free(g as *u8);
+    }
+    free(h as *u8); kg_buffer_free(b); kg_buffer_free(o);
+    return bad;
+}
+fn ck_compact_case(ctx: *KgCtx, n: int) -> int {
+    let hv = alloc(n * 4 + 8) as *f32; let hm = alloc(n * 4 + 8) as *u32;
+    for (i in 0..n) { hv[i] = i as float; hm[i] = (ck_rand() % 3 == 0) ? 1 : 0; }
+    let bv = kg_buffer_from(ctx, hv as *u8, n); let bm = kg_buffer_from(ctx, hm as *u8, n); let bo = kg_buffer(ctx, n * 4);
+    let cnt = kg_compact(ctx, bo, bv, bm, n);
+    let ro = alloc(n * 4 + 8) as *f32; kg_read(bo, 0, ro as *u8, n * 4);
+    var k = 0; var bad = 0;
+    for (i in 0..n) { if (hm[i] != 0) { if (ro[k] != hv[i]) { bad++; } k++; } }
+    if (cnt != k) { bad++; }
+    free(hv as *u8); free(hm as *u8); free(ro as *u8); kg_buffer_free(bv); kg_buffer_free(bm); kg_buffer_free(bo);
+    return bad;
+}
+fn ck_reduce_axis_case(ctx: *KgCtx, o: int, r: int, inn: int) -> int {
+    let n = o * r * inn; let h = ck_hf(n); let b = ck_up(ctx, h, n); let out = kg_buffer(ctx, o * inn * 4);
+    var bad = 0;
+    for (op in 0..4) {
+        if (kg_reduce_axis_f32(ctx, out, b, o, r, inn, op) != 0) { bad++; continue; }
+        let got = ck_down(out, o * inn);
+        for (a in 0..o) { for (i in 0..inn) {
+            var acc = op == 1 ? 9.0 : (op == 2 ? -9.0 : 0.0);
+            for (k in 0..r) { let v = h[(a * r + k) * inn + i]; if (op == 1) { if (v < acc) { acc = v; } } else if (op == 2) { if (v > acc) { acc = v; } } else { acc += v; } }
+            if (op == 3) { acc = acc / r; }
+            if (!ck_near(got[a * inn + i], acc, 1e-3)) { bad++; }
+        } }
+        free(got as *u8);
+    }
+    free(h as *u8); kg_buffer_free(b); kg_buffer_free(out);
+    return bad;
+}
+
+// ---- the twelve checks
+fn ck_buffers(ctx: *KgCtx, quick: int) -> int {
+    var bad = 0;
+    let n = 5000; let h = alloc(n * 4) as *u32; for (i in 0..n) { h[i] = (i * 2654435761) as u32; }
+    let b = kg_buffer_from(ctx, h as *u8, n); let g = alloc(n * 4) as *u32;
+    kg_read(b, 0, g as *u8, n * 4); for (i in 0..n) { if (g[i] != h[i]) { bad++; } }
+    let c = kg_buffer(ctx, 400); kg_copy(c, 0, b, 4 * 100, 400); kg_read(c, 0, g as *u8, 400);
+    for (i in 0..100) { if (g[i] != h[100 + i]) { bad++; } }
+    kg_zero_range(c, 40, 80); kg_read(c, 0, g as *u8, 400);
+    for (i in 0..100) { let want = (i >= 10 && i < 30) ? 0 : h[100 + i]; if (g[i] != want) { bad++; } }
+    var fresh = 0; let z = kg_buffer(ctx, 4096); kg_read(z, 0, g as *u8, 1024 * 4); for (i in 0..1024) { if (g[i] != 0) { fresh++; } }
+    bad += fresh;
+    let mb = quick != 0 || ck_is_cpu(ctx) ? 4 : 32;
+    let nn = mb * 262144; let big = kg_buffer(ctx, nn * 4);
+    if (big == null) { return bad + 1; }
+    let hb = alloc(nn * 4) as *u32; for (i in 0..nn) { hb[i] = (i * 40503 + 7) as u32; }
+    kg_write(big, 0, hb as *u8, nn * 4);
+    let gb = alloc(nn * 4) as *u32; kg_read(big, 0, gb as *u8, nn * 4);
+    for (i in 0..nn) { if (gb[i] != hb[i]) { bad++; } }
+    free(hb as *u8); free(gb as *u8); kg_buffer_free(big);
+    return bad;
+}
+fn ck_elementwise(ctx: *KgCtx, quick: int) -> int {
+    let n = 3001; let hx = ck_hf(n); let hy = ck_hf(n);
+    let x = ck_up(ctx, hx, n); let y = ck_up(ctx, hy, n); let o = kg_buffer(ctx, n * 4);
+    var bad = 0;
+    kg_axpy_f32(ctx, y, x, 2.0, n); var g = ck_down(y, n); for (i in 0..n) { if (!ck_near(g[i], 2.0 * hx[i] + hy[i], 1e-4)) { bad++; } }
+    kg_add_f32(ctx, o, x, x, n); g = ck_down(o, n); for (i in 0..n) { if (!ck_near(g[i], 2.0 * hx[i], 1e-5)) { bad++; } }
+    kg_mul_f32(ctx, o, x, x, n); g = ck_down(o, n); for (i in 0..n) { if (!ck_near(g[i], hx[i] * hx[i], 1e-4)) { bad++; } }
+    kg_unary_f32(ctx, OPU_SIGMOID, o, x, n); g = ck_down(o, n); for (i in 0..n) { if (!ck_near(g[i], 1.0 / (1.0 + exp(0.0 - hx[i])), 1e-4)) { bad++; } }
+    kg_unary_f32(ctx, OPU_SILU, o, x, n); g = ck_down(o, n); for (i in 0..n) { if (!ck_near(g[i], hx[i] / (1.0 + exp(0.0 - hx[i])), 1e-3)) { bad++; } }
+    kg_unary_f32(ctx, OPU_TANH, o, x, n); g = ck_down(o, n); for (i in 0..n) { if (!ck_near(g[i], ck_tanh(hx[i]), 1e-3)) { bad++; } }
+    let u = kg_buffer(ctx, 400); kg_fill_u32(ctx, u, 100, 0xDEADBEEF);
+    let hu = alloc(400) as *u32; kg_read(u, 0, hu as *u8, 400); for (i in 0..100) { if (hu[i] != 0xDEADBEEF) { bad++; } }
+    return bad;
+}
+fn ck_reductions(ctx: *KgCtx, quick: int) -> int {
+    let n = 3001; var bad = 0;
+    let hf = ck_hf(n); let hu = alloc(n * 4) as *u32; let hi = alloc(n * 4) as *i32;
+    for (i in 0..n) { hu[i] = (ck_rand() % 1000) as u32; hi[i] = (ck_rand() % 2001 - 1000) as i32; }
+    let bf = ck_up(ctx, hf, n); let bu = kg_buffer_from(ctx, hu as *u8, n); let bi = kg_buffer_from(ctx, hi as *u8, n);
+    var s = 0.0; var mn = 9.0; var mx = -9.0; var su = 0; var si = 0; var am = 0;
+    for (i in 0..n) { s += hf[i]; if (hf[i] < mn) { mn = hf[i]; } if (hf[i] > mx) { mx = hf[i]; } su += hu[i]; si += hi[i]; if (hf[i] > hf[am]) { am = i; } }
+    if (!ck_near(kg_sum_f32(ctx, bf, n), s, 1e-3)) { bad++; }
+    if (!ck_near(kg_min_f32(ctx, bf, n), mn, 1e-6) || !ck_near(kg_max_f32(ctx, bf, n), mx, 1e-6)) { bad++; }
+    if (kg_sum_u32(ctx, bu, n) != su || kg_sum_i32(ctx, bi, n) != si) { bad++; }
+    if (kg_argmax_f32(ctx, bf, n) != am) { bad++; }
+    var d = 0.0; for (i in 0..n) { d += hf[i] * hf[i]; }
+    if (!ck_near(kg_dot_f32(ctx, bf, bf, n), d, 1e-3)) { bad++; }
+    return bad;
+}
+fn ck_scan(ctx: *KgCtx, quick: int) -> int {
+    var bad = 0;
+    bad += ck_scan_case(ctx, 1, 0); bad += ck_scan_case(ctx, 255, 1); bad += ck_scan_case(ctx, 257, 0); bad += ck_scan_case(ctx, 5000, 1);
+    if (quick == 0 && !ck_is_cpu(ctx)) { bad += ck_scan_case(ctx, 70001, 0); bad += ck_scan_case(ctx, 70001, 1); }
+    return bad;
+}
+fn ck_gemm(ctx: *KgCtx, quick: int) -> int {
+    var bad = 0;
+    bad += ck_gemm_case(ctx, 70, 50, 37, 0, 0, 1, 0, 0, 1.0, 0.0);
+    bad += ck_gemm_case(ctx, 65, 129, 33, 1, 0, 1, 1, 0, 0.5, 0.0);
+    bad += ck_gemm_case(ctx, 17, 31, 40, 0, 1, 3, 1, 1, 1.0, 1.0);
+    bad += ck_gemm_case(ctx, 64, 64, 16, 1, 1, 2, 0, 2, 2.0, 0.5);
+    bad += ck_gemm_case(ctx, 3, 5, 0, 0, 0, 1, 1, 0, 1.0, 1.0);
+    if (quick == 0 && !ck_is_cpu(ctx)) { bad += ck_gemm_case(ctx, 130, 190, 150, 0, 1, 2, 1, 1, 1.0, 0.0); }
+    if (!ck_is_cpu(ctx)) {               // the autotuned matmul must be right whichever kernel it picks
+        let M = 128; let K = 256; let N = 128; let ha = ck_hf(M * K); let hb = ck_hf(K * N);
+        let a = ck_up(ctx, ha, M * K); let b = ck_up(ctx, hb, K * N); let c = kg_buffer(ctx, M * N * 4);
+        for (round in 0..2) {
+            kg_matmul_f32(ctx, c, a, b, M, N, K); let g = ck_down(c, M * N);
+            for (r in 0..M) { for (q in 0..N) { var acc = 0.0; for (t in 0..K) { acc += ha[r * K + t] * hb[t * N + q]; } if (!ck_near(g[r * N + q], acc, 2e-3)) { bad++; } } }
+        }
+    }
+    return bad;
+}
+fn ck_sort(ctx: *KgCtx, quick: int) -> int {
+    var bad = 0;
+    let big = ck_is_cpu(ctx) ? 1500 : (quick != 0 ? 5000 : 40000);
+    bad += ck_sort_case(ctx, 1, 0); bad += ck_sort_case(ctx, 513, 0); bad += ck_sort_case(ctx, big, 0);
+    bad += ck_sort_case(ctx, 2500, 1); bad += ck_sort_case(ctx, 2500, 2); bad += ck_sort_case(ctx, 2000, 3); bad += ck_sort_case(ctx, 2000, 4);
+    return bad;
+}
+fn ck_compaction(ctx: *KgCtx, quick: int) -> int { return ck_compact_case(ctx, 2000) + ck_compact_case(ctx, 1); }
+fn ck_random(ctx: *KgCtx, quick: int) -> int {
+    let n = 4096; var bad = 0;
+    let b = kg_buffer(ctx, n * 4); let c = kg_buffer(ctx, n * 4);
+    let ref = kg_open_cpu(); let rb = kg_buffer(ref, n * 4);
+    let h1 = alloc(n * 4) as *u32; let h2 = alloc(n * 4) as *u32;
+    kg_rand_uniform_f32(ctx, b, n, 42, 0.0, 1.0); kg_rand_uniform_f32(ref, rb, n, 42, 0.0, 1.0);
+    kg_read(b, 0, h1 as *u8, n * 4); kg_read(rb, 0, h2 as *u8, n * 4); for (i in 0..n) { if (h1[i] != h2[i]) { bad++; } }
+    kg_rand_u32(ctx, c, n, 7); kg_rand_u32(ref, rb, n, 7);
+    kg_read(c, 0, h1 as *u8, n * 4); kg_read(rb, 0, h2 as *u8, n * 4); for (i in 0..n) { if (h1[i] != h2[i]) { bad++; } }
+    kg_rand_normal_f32(ctx, b, n, 3, 2.0, 3.0);
+    let f = ck_down(b, n); var m = 0.0; for (i in 0..n) { m += f[i]; } m = m / n;
+    var v = 0.0; for (i in 0..n) { v += (f[i] - m) * (f[i] - m); } v = v / n;
+    if (!ck_near(m, 2.0, 0.1) || !ck_near(sqrt(v), 3.0, 0.1)) { bad++; }
+    kg_close(ref);
+    return bad;
+}
+fn ck_fft(ctx: *KgCtx, quick: int) -> int {
+    let n = 64; let batch = 3; var bad = 0;
+    let hx = ck_hf(n * batch * 2); let bx = ck_up(ctx, hx, n * batch * 2); let by = kg_buffer(ctx, n * batch * 8); let bz = kg_buffer(ctx, n * batch * 8);
+    if (kg_fft_f32(ctx, by, bx, n, batch, 0) != 0) { return 1; }
+    let hy = ck_down(by, n * batch * 2);
+    for (z in 0..batch) { for (k in 0..n) {
+        var re = 0.0; var im = 0.0;
+        for (t in 0..n) {
+            let ang = -6.283185307179586 * (k * t % n) as float / n as float;
+            let xr = hx[(z * n + t) * 2]; let xi = hx[(z * n + t) * 2 + 1];
+            re += xr * cos(ang) - xi * sin(ang); im += xr * sin(ang) + xi * cos(ang);
+        }
+        var d1 = hy[(z * n + k) * 2] - re; if (d1 < 0.0) { d1 = 0.0 - d1; } var d2 = hy[(z * n + k) * 2 + 1] - im; if (d2 < 0.0) { d2 = 0.0 - d2; }
+        if (d1 > 3e-3 || d2 > 3e-3) { bad++; }
+    } }
+    kg_fft_f32(ctx, bz, by, n, batch, 1); let hz = ck_down(bz, n * batch * 2);
+    for (i in 0..n * batch * 2) { var d = hz[i] - hx[i]; if (d < 0.0) { d = 0.0 - d; } if (d > 3e-3) { bad++; } }
+    return bad;
+}
+fn ck_nn(ctx: *KgCtx, quick: int) -> int {
+    var bad = 0;
+    // softmax + layernorm
+    let rows = 5; let cols = 300; let h = ck_hf(rows * cols); let x = ck_up(ctx, h, rows * cols); let o = kg_buffer(ctx, rows * cols * 4);
+    kg_softmax_f32(ctx, o, x, rows, cols); var g = ck_down(o, rows * cols);
+    for (r in 0..rows) {
+        var mx = -9.0; for (j in 0..cols) { if (h[r * cols + j] > mx) { mx = h[r * cols + j]; } }
+        var s = 0.0; for (j in 0..cols) { s += exp(h[r * cols + j] - mx); }
+        for (j in 0..cols) { if (!ck_near(g[r * cols + j], exp(h[r * cols + j] - mx) / s, 1e-3)) { bad++; } }
+    }
+    kg_layernorm_f32(ctx, o, x, null, null, rows, cols, 1e-5); g = ck_down(o, rows * cols);
+    for (r in 0..rows) {
+        var m = 0.0; for (j in 0..cols) { m += h[r * cols + j]; } m = m / cols;
+        var v = 0.0; for (j in 0..cols) { v += (h[r * cols + j] - m) * (h[r * cols + j] - m); } v = v / cols;
+        for (j in 0..cols) { if (!ck_near(g[r * cols + j], (h[r * cols + j] - m) / sqrt(v + 1e-5), 2e-3)) { bad++; } }
+    }
+    // causal attention
+    let B = 2; let S = 9; let D = 5;
+    let hq = ck_hf(B * S * D); let hk = ck_hf(B * S * D); let hv = ck_hf(B * S * D);
+    let q = ck_up(ctx, hq, B * S * D); let k = ck_up(ctx, hk, B * S * D); let v = ck_up(ctx, hv, B * S * D); let ao = kg_buffer(ctx, B * S * D * 4);
+    kg_attention_f32(ctx, ao, q, k, v, B, S, S, D, 0.5, 1); g = ck_down(ao, B * S * D);
+    for (b in 0..B) { for (i in 0..S) {
+        var sc: float[9]; var mx = -1e30;
+        for (j in 0..i + 1) { var d = 0.0; for (t in 0..D) { d += hq[(b * S + i) * D + t] * hk[(b * S + j) * D + t]; } sc[j] = d * 0.5; if (sc[j] > mx) { mx = sc[j]; } }
+        var s = 0.0; for (j in 0..i + 1) { sc[j] = exp(sc[j] - mx); s += sc[j]; }
+        for (t in 0..D) { var acc = 0.0; for (j in 0..i + 1) { acc += sc[j] / s * hv[(b * S + j) * D + t]; } if (!ck_near(g[(b * S + i) * D + t], acc, 3e-3)) { bad++; } }
+    } }
+    // convolution with stride, padding, bias, relu; max pooling
+    let N = 1; let C = 3; let H = 8; let W = 7; let F = 4; let KH = 3; let KW = 3;
+    let OH = kg_conv_out_size(H, KH, 2, 1); let OW = kg_conv_out_size(W, KW, 2, 1);
+    let hi = ck_hf(N * C * H * W); let hw = ck_hf(F * C * KH * KW); let hb = ck_hf(F);
+    let xi = ck_up(ctx, hi, N * C * H * W); let xw = ck_up(ctx, hw, F * C * KH * KW); let xb = ck_up(ctx, hb, F); let co = kg_buffer(ctx, N * F * OH * OW * 4);
+    kg_conv2d_f32(ctx, co, xi, xw, xb, N, C, H, W, F, KH, KW, 2, 1, ACT_RELU); g = ck_down(co, N * F * OH * OW);
+    for (f in 0..F) { for (oy in 0..OH) { for (ox in 0..OW) {
+        var acc = hb[f];
+        for (c in 0..C) { for (ky in 0..KH) { for (kx in 0..KW) {
+            let iy = oy * 2 + ky - 1; let ix = ox * 2 + kx - 1;
+            if (iy >= 0 && iy < H && ix >= 0 && ix < W) { acc += hi[(c * H + iy) * W + ix] * hw[((f * C + c) * KH + ky) * KW + kx]; }
+        } } }
+        if (!ck_near(g[(f * OH + oy) * OW + ox], acc > 0.0 ? acc : 0.0, 2e-3)) { bad++; }
+    } } }
+    let po = kg_buffer(ctx, C * 4 * 3 * 4); kg_pool2d_f32(ctx, po, xi, C, H, W, 2, 2, 0, 0); g = ck_down(po, C * 4 * 3);
+    for (c in 0..C) { for (y in 0..4) { for (xx in 0..3) {
+        var best = -9.0; for (a in 0..2) { for (bb in 0..2) { let vv = hi[(c * H + y * 2 + a) * W + xx * 2 + bb]; if (vv > best) { best = vv; } } }
+        if (!ck_near(g[(c * 4 + y) * 3 + xx], best, 1e-5)) { bad++; }
+    } } }
+    bad += ck_reduce_axis_case(ctx, 4, 33, 5); bad += ck_reduce_axis_case(ctx, 3, 300, 1);
+    return bad;
+}
+fn ck_tensor(ctx: *KgCtx, quick: int) -> int {
+    var bad = 0;
+    var sa: int[4] = [2, 3, 4, 1]; var sb: int[4] = [4, 5, 1, 1];
+    let ha = ck_hf(24); let hb = ck_hf(20);
+    let A = kt_from_host(ctx, ha as *u8, 3, &sa[0], KT_DT_F32); let B = kt_from_host(ctx, hb as *u8, 2, &sb[0], KT_DT_F32);
+    let C = kt_matmul(A, B);
+    if (C == null) { return 1; }
+    let g = kt_to_host(C) as *f32;
+    for (z in 0..2) { for (i in 0..3) { for (j in 0..5) { var acc = 0.0; for (k in 0..4) { acc += ha[(z * 3 + i) * 4 + k] * hb[k * 5 + j]; } if (!ck_near(g[(z * 3 + i) * 5 + j], acc, 2e-3)) { bad++; } } } }
+    let T = kt_transpose(A, 1, 2); let gt = kt_to_host(T) as *f32;
+    for (z in 0..2) { for (i in 0..3) { for (k in 0..4) { if (gt[(z * 4 + k) * 3 + i] != ha[(z * 3 + i) * 4 + k]) { bad++; } } } }
+    var s1: int[4] = [4, 1, 1, 1]; let hbias = ck_hf(4); let bias = kt_from_host(ctx, hbias as *u8, 1, &s1[0], KT_DT_F32);
+    let sum = kt_add(A, bias);
+    if (sum == null) { bad++; } else { let gs = kt_to_host(sum) as *f32; for (i in 0..24) { if (!ck_near(gs[i], ha[i] + hbias[i % 4], 1e-5)) { bad++; } } }
+    return bad;
+}
+fn ck_atomics(ctx: *KgCtx, quick: int) -> int {
+    let HN = 3000; let hd = alloc(HN * 4) as *u32; for (i in 0..HN) { hd[i] = (ck_rand() % 20) as u32; }
+    let db = kg_buffer_from(ctx, hd as *u8, HN); let hb = kg_buffer(ctx, 16 * 4);
+    if (kg_histogram_u32(ctx, hb, db, HN, 16) != 0) { return 1; }
+    let hh = alloc(64) as *u32; kg_read(hb, 0, hh as *u8, 64);
+    let cnt = alloc(128) as *int; for (i in 0..16) { cnt[i] = 0; }
+    for (i in 0..HN) { var q = hd[i]; if (q > 15) { q = 15; } cnt[q]++; }
+    var bad = 0; for (i in 0..16) { if (hh[i] != cnt[i]) { bad++; } }
+    return bad;
+}
+/// run check `id` on a device; the result is the number of wrong values (a failing call counts as one)
+fn ck_run(id: int, ctx: *KgCtx, quick: int) -> int {
+    ck_seed(1000 + id);
+    let e0 = emu_errors;
+    let r = ck_run_one(id, ctx, quick);
+    return r + (emu_errors - e0);                      // misuse of the (emulated) Direct3D 12 API counts as a failure
+}
+fn ck_run_one(id: int, ctx: *KgCtx, quick: int) -> int {
+    return match (id) {
+        0 => ck_buffers(ctx, quick), 1 => ck_elementwise(ctx, quick), 2 => ck_reductions(ctx, quick), 3 => ck_scan(ctx, quick),
+        4 => ck_gemm(ctx, quick), 5 => ck_sort(ctx, quick), 6 => ck_compaction(ctx, quick), 7 => ck_random(ctx, quick),
+        8 => ck_fft(ctx, quick), 9 => ck_nn(ctx, quick), 10 => ck_tensor(ctx, quick), 11 => ck_atomics(ctx, quick), _ => ck_allops(ctx, quick)
+    };
+}
+
+// ================================================================== a kernel that uses every KGIR operation
+var ao_p: *KgProg; var ao_n: int; var ao_i: int; var ao_of: int; var ao_ou: int; var ao_oi: int;
+var ao_nf: int; var ao_nu: int; var ao_ni: int;
+fn ao_slot(buf: int, k: int) -> int { return kb_add(ao_p, kb_mul(ao_p, kb_u32(ao_p, k), ao_n), ao_i); }
+fn aof(v: int) { kb_store(ao_p, ao_of, ao_slot(ao_of, ao_nf), v); ao_nf++; }
+fn aou(v: int) { kb_store(ao_p, ao_ou, ao_slot(ao_ou, ao_nu), v); ao_nu++; }
+fn aoi(v: int) { kb_store(ao_p, ao_oi, ao_slot(ao_oi, ao_ni), v); ao_ni++; }
+fn ao_prog() -> *KgProg {
+    let p = kb_new("kg_all_ops"); ao_p = p; kb_local_size(p, 64, 1, 1);
+    let inf = kb_buf(p, KT_F32, 1); let inu = kb_buf(p, KT_U32, 1); let ini = kb_buf(p, KT_I32, 1);
+    let of = kb_buf(p, KT_F32, 0); let ou = kb_buf(p, KT_U32, 0); let oi = kb_buf(p, KT_I32, 0);
+    let acc = kb_buf(p, KT_U32, 0); let acci = kb_buf(p, KT_I32, 0);
+    let n = kb_scalar(p, KT_U32); let sf = kb_scalar(p, KT_F32);
+    let sh = kb_shared(p, KT_U32, 64);
+    ao_of = of; ao_ou = ou; ao_oi = oi; ao_n = n; ao_nf = 0; ao_nu = 0; ao_ni = 0;
+    let i = kb_gid(p, 0); ao_i = i;                 // (the kernel is launched with exactly n invocations: no guard, so no barrier follows a return)
+    let j = kb_rem(p, kb_add(p, i, kb_u32(p, 7)), n); let j2 = kb_rem(p, kb_add(p, i, kb_u32(p, 5)), n); let j3 = kb_rem(p, kb_add(p, i, kb_u32(p, 3)), n);
+    let x = kb_load(p, inf, i); let y = kb_load(p, inf, j); let u = kb_load(p, inu, i); let v = kb_load(p, inu, j2); let a = kb_load(p, ini, i); let b = kb_load(p, ini, j3);
+    let f1 = kb_f32(p, 1.0); let f0 = kb_f32(p, 0.0);
+    // f32 arithmetic and comparisons
+    aof(kb_add(p, x, y)); aof(kb_sub(p, x, y)); aof(kb_mul(p, x, y)); aof(kb_min(p, x, y)); aof(kb_max(p, x, y));
+    let ypos = kb_add(p, kb_abs(p, y), kb_f32(p, 0.5));
+    aof(kb_div(p, x, ypos)); aof(kb_rem(p, x, ypos)); aof(kb_neg(p, x)); aof(kb_abs(p, x)); aof(kb_fma(p, x, y, sf));
+    aof(kb_select(p, kb_lt(p, x, y), x, y)); aof(kb_select(p, kb_ge(p, x, f0), f1, kb_f32(p, -1.0)));
+    aof(kb_select(p, kb_land(p, kb_ne(p, x, y), kb_lnot(p, kb_eq(p, x, f0))), f1, f0)); aof(kb_select(p, kb_lor(p, kb_le(p, x, f0), kb_gt(p, y, f0)), f1, f0));
+    // f32 functions
+    let ax = kb_add(p, kb_abs(p, x), f0);
+    aof(kb_sqrt(p, ax)); aof(kb_rsqrt(p, kb_add(p, ax, f1))); aof(kb_sin(p, x)); aof(kb_cos(p, x)); aof(kb_exp(p, kb_min(p, x, kb_f32(p, 20.0)))); aof(kb_log(p, ax));
+    aof(kb_exp2(p, kb_min(p, x, kb_f32(p, 20.0)))); aof(kb_log2(p, ax)); aof(kb_floor(p, x)); aof(kb_ceil(p, x)); aof(kb_trunc(p, x)); aof(kb_round(p, x));
+    aof(kb_tanh(p, x)); aof(kb_atan(p, x)); aof(kb_sinh(p, kb_min(p, kb_max(p, x, kb_f32(p, -20.0)), kb_f32(p, 20.0)))); aof(kb_cosh(p, kb_min(p, kb_max(p, x, kb_f32(p, -20.0)), kb_f32(p, 20.0))));
+    aof(kb_sign(p, x)); aof(kb_fract(p, x)); aof(kb_atan2(p, x, y)); aof(kb_pow(p, ax, kb_mul(p, y, kb_f32(p, 0.5))));
+    let unit = kb_sub(p, kb_mul(p, kb_sub(p, kb_cast(p, KT_F32, kb_rem(p, i, kb_u32(p, 21))), kb_f32(p, 10.0)), kb_f32(p, 0.1)), f0);     // -1.0 .. 1.0
+    aof(kb_asin(p, unit)); aof(kb_acos(p, unit));
+    aof(kb_select(p, kb_isnan(p, kb_log(p, x)), f1, f0)); aof(kb_select(p, kb_isinf(p, kb_div(p, f1, kb_mul(p, x, f0))), f1, f0));
+    aof(kb_cast(p, KT_F32, kb_cast(p, KT_I32, kb_mul(p, x, kb_f32(p, 3.7))))); aof(kb_cast(p, KT_F32, kb_cast(p, KT_U32, ax)));
+    aof(kb_bitcast(p, KT_F32, kb_bitcast(p, KT_U32, x)));
+    // 32-bit integers
+    aou(kb_add(p, u, v)); aou(kb_sub(p, u, v)); aou(kb_mul(p, u, v)); aou(kb_div(p, u, kb_or(p, v, kb_u32(p, 1)))); aou(kb_rem(p, u, kb_or(p, v, kb_u32(p, 1))));
+    aou(kb_min(p, u, v)); aou(kb_max(p, u, v)); aou(kb_and(p, u, v)); aou(kb_or(p, u, v)); aou(kb_xor(p, u, v));
+    aou(kb_shl(p, u, kb_and(p, v, kb_u32(p, 31)))); aou(kb_shr(p, u, kb_and(p, v, kb_u32(p, 31)))); aou(kb_not(p, u)); aou(kb_neg(p, u));
+    aou(kb_popcount(p, u)); aou(kb_clz(p, u)); aou(kb_ctz(p, u)); aou(kb_rotl(p, u, kb_and(p, v, kb_u32(p, 31)))); aou(kb_bitcast(p, KT_U32, kb_bitcast(p, KT_F32, u)));
+    aou(kb_select(p, kb_lt(p, u, v), kb_u32(p, 1), kb_u32(p, 2))); aou(kb_cast(p, KT_U32, kb_ge(p, u, v)));
+    let bsafe = kb_or(p, b, kb_i32(p, 1));
+    aoi(kb_add(p, a, b)); aoi(kb_sub(p, a, b)); aoi(kb_mul(p, a, b)); aoi(kb_div(p, a, bsafe)); aoi(kb_rem(p, a, bsafe)); aoi(kb_min(p, a, b)); aoi(kb_max(p, a, b));
+    aoi(kb_and(p, a, b)); aoi(kb_or(p, a, b)); aoi(kb_xor(p, a, b)); aoi(kb_shl(p, a, kb_and(p, b, kb_i32(p, 31)))); aoi(kb_shr(p, a, kb_and(p, b, kb_i32(p, 31))));
+    aoi(kb_not(p, a)); aoi(kb_neg(p, a)); aoi(kb_abs(p, a)); aoi(kb_popcount(p, a)); aoi(kb_clz(p, a)); aoi(kb_ctz(p, a)); aoi(kb_cast(p, KT_I32, kb_mul(p, kb_cast(p, KT_F32, a), kb_f32(p, 1.5))));
+    aoi(kb_select(p, kb_lnot(p, kb_lt(p, a, b)), kb_i32(p, -7), kb_i32(p, 7)));
+    // control flow: a counted loop with an early break, an if / else, an early return
+    let t = kb_var(p, kb_u32(p, 0)); let k = kb_var(p, kb_u32(p, 0));
+    kb_loop(p); kb_break_if(p, kb_ge(p, kb_get(p, k), kb_u32(p, 40)));
+    kb_if(p, kb_eq(p, kb_and(p, kb_get(p, k), kb_u32(p, 1)), kb_u32(p, 0))); kb_set(p, t, kb_add(p, kb_get(p, t), kb_get(p, k)));
+    kb_else(p); kb_set(p, t, kb_add(p, kb_get(p, t), kb_u32(p, 1))); kb_endif(p);
+    kb_set(p, k, kb_add(p, kb_get(p, k), kb_u32(p, 1))); kb_endloop(p);
+    aou(kb_add(p, kb_get(p, t), i));
+    // shared memory and a barrier: each invocation reads its mirror image
+    kb_sstore(p, sh, kb_lid(p, 0), kb_mul(p, i, kb_u32(p, 3))); kb_barrier(p);
+    aou(kb_sload(p, sh, kb_sub(p, kb_u32(p, 63), kb_lid(p, 0)))); kb_barrier(p);
+    // atomics: commutative ones into shared slots (deterministic result), exchange and compare-and-swap into per-invocation slots
+    kb_atomic_add(p, acc, kb_u32(p, 0), u); kb_atomic_min(p, acc, kb_u32(p, 1), u); kb_atomic_max(p, acc, kb_u32(p, 2), u);
+    kb_atomic_and(p, acc, kb_u32(p, 3), kb_or(p, u, kb_u32(p, 0xF0F0F0F0))); kb_atomic_or(p, acc, kb_u32(p, 4), kb_and(p, u, kb_u32(p, 0xFF)));
+    kb_atomic_xor(p, acc, kb_u32(p, 5), u); kb_atomic_add(p, acci, kb_u32(p, 0), a); kb_atomic_min(p, acci, kb_u32(p, 1), a); kb_atomic_max(p, acci, kb_u32(p, 2), a);
+    aou(kb_atomic_xchg(p, acc, kb_add(p, kb_u32(p, 16), i), kb_add(p, i, kb_u32(p, 1000))));
+    aou(kb_atomic_cas(p, acc, kb_add(p, kb_u32(p, 96), i), kb_u32(p, 0), kb_add(p, i, kb_u32(p, 500))));
+    kb_return_if(p, kb_ge(p, i, kb_u32(p, 1000)));
+    return p;
+}
+fn ck_allops_run(ctx: *KgCtx, outf: *f32, outu: *u32, outi: *i32, accu: *u32, acci: *i32) -> int {
+    let n = 64;
+    let hf = alloc(n * 4) as *f32; let hu = alloc(n * 4) as *u32; let hi = alloc(n * 4) as *i32;
+    for (i in 0..n) { hf[i] = (i - 32) as float * 0.1 + 0.037; hu[i] = ((i * 2654435761 + 12345) & 0xFFFFFFFF) as u32; hi[i] = ((i * 37) % 201 - 100) as i32; }
+    hf[0] = 100.0; hf[1] = -100.0; hf[2] = 0.0; hf[3] = 1.0; hu[0] = 0; hu[1] = 1; hu[2] = 0x80000000; hu[3] = 0xFFFFFFFF; hi[0] = 0; hi[1] = -1; hi[2] = 1000000000;
+    let p = ao_prog(); kb_finish(p);
+    let bf = kg_buffer_from(ctx, hf as *u8, n); let bu = kg_buffer_from(ctx, hu as *u8, n); let bi = kg_buffer_from(ctx, hi as *u8, n);
+    let of = kg_buffer(ctx, ao_nf * n * 4); let ou = kg_buffer(ctx, ao_nu * n * 4); let oi = kg_buffer(ctx, ao_ni * n * 4);
+    let ac = kg_buffer(ctx, 160 * 4); let ai = kg_buffer(ctx, 8 * 4);
+    let init = alloc(160 * 4) as *u32; for (q in 0..160) { init[q] = 0; } init[1] = 0xFFFFFFFF; init[3] = 0xFFFFFFFF; kg_write(ac, 0, init as *u8, 160 * 4);
+    let ii = alloc(8 * 4) as *i32; for (q in 0..8) { ii[q] = 0; } ii[1] = 2147483647; ii[2] = -2147483648; kg_write(ai, 0, ii as *u8, 32);
+    let k = kg_kernel(ctx, p);
+    if (k == null) { return -1; }
+    let a = kg_args(); kg_arg_buf(a, bf); kg_arg_buf(a, bu); kg_arg_buf(a, bi); kg_arg_buf(a, of); kg_arg_buf(a, ou); kg_arg_buf(a, oi); kg_arg_buf(a, ac); kg_arg_buf(a, ai);
+    kg_arg_u32(a, n); kg_arg_f32(a, 0.25);
+    let r = kg_launch(ctx, k, a, 1, 1, 1);
+    kg_args_free(a);
+    if (r != 0) { return -1; }
+    kg_read(of, 0, outf as *u8, ao_nf * n * 4); kg_read(ou, 0, outu as *u8, ao_nu * n * 4); kg_read(oi, 0, outi as *u8, ao_ni * n * 4);
+    kg_read(ac, 0, accu as *u8, 160 * 4); kg_read(ai, 0, acci as *u8, 32);
+    return 0;
+}
+fn ck_allops(ctx: *KgCtx, quick: int) -> int {
+    let ref = kg_open_cpu();
+    let nf = 128 * 64; let nu = 64 * 64; let ni = 64 * 64;       // generous: the kernel defines how many outputs it really has (ao_nf, ao_nu, ao_ni)
+    let f1 = alloc(nf * 4) as *f32; let u1 = alloc(nu * 4) as *u32; let i1 = alloc(ni * 4) as *i32; let a1 = alloc(640) as *u32; let ai1 = alloc(32) as *i32;
+    let f2 = alloc(nf * 4) as *f32; let u2 = alloc(nu * 4) as *u32; let i2 = alloc(ni * 4) as *i32; let a2 = alloc(640) as *u32; let ai2 = alloc(32) as *i32;
+    if (ck_allops_run(ref, f2, u2, i2, a2, ai2) != 0) { kg_close(ref); return 1000; }
+    let cf = ao_nf; let cu = ao_nu; let ci = ao_ni;
+    if (cf > 128 || cu > 64 || ci > 64) { kg_close(ref); return 1001; }
+    if (ck_allops_run(ctx, f1, u1, i1, a1, ai1) != 0) { kg_close(ref); return 1000; }
+    var bad = 0;
+    for (i in 0..cf * 64) { if (!ck_near(f1[i], f2[i], 2e-3)) { bad++; } }
+    for (i in 0..cu * 64) { if (u1[i] != u2[i]) { bad++; } }
+    for (i in 0..ci * 64) { if (i1[i] != i2[i]) { bad++; } }
+    for (i in 0..6) { if (a1[i] != a2[i]) { bad++; } }
+    for (i in 0..3) { if (ai1[i] != ai2[i]) { bad++; } }
+    for (i in 16..80) { if (a1[i] != a2[i] && true) { if (a1[i] != a2[i]) { bad++; } } }
+    kg_close(ref);
+    return bad;
+}

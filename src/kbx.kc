@@ -1,0 +1,77 @@
+// kbx.kc -- helpers for writing the library's own kernels: short builder names, a program cache, launch helpers, activations.
+// Author: Divyanshu Sinha (MIT License)
+import "ops.kc";
+
+fn kx_u(p: *KgProg, v: int) -> int { return kb_u32(p, v); }
+fn kx_i(p: *KgProg, v: int) -> int { return kb_i32(p, v); }
+fn kx_f(p: *KgProg, v: float) -> int { return kb_f32(p, v); }
+fn kx_add(p: *KgProg, a: int, b: int) -> int { return kb_add(p, a, b); }
+fn kx_sub(p: *KgProg, a: int, b: int) -> int { return kb_sub(p, a, b); }
+fn kx_mul(p: *KgProg, a: int, b: int) -> int { return kb_mul(p, a, b); }
+fn kx_div(p: *KgProg, a: int, b: int) -> int { return kb_div(p, a, b); }
+fn kx_rem(p: *KgProg, a: int, b: int) -> int { return kb_rem(p, a, b); }
+fn kx_lt(p: *KgProg, a: int, b: int) -> int { return kb_lt(p, a, b); }
+fn kx_ge(p: *KgProg, a: int, b: int) -> int { return kb_ge(p, a, b); }
+fn kx_ld(p: *KgProg, b: int, i: int) -> int { return kb_load(p, b, i); }
+fn kx_au(p: *KgProg, a: int, k: int) -> int { return kb_add(p, a, kb_u32(p, k)); }
+fn kx_mu(p: *KgProg, a: int, k: int) -> int { return kb_mul(p, a, kb_u32(p, k)); }
+fn kx_get(p: *KgProg, v: int) -> int { return kb_get(p, v); }
+fn kx_set(p: *KgProg, v: int, x: int) { kb_set(p, v, x); }
+fn kx_inc(p: *KgProg, v: int, by: int) { kb_set(p, v, kb_add(p, kb_get(p, v), kb_u32(p, by))); }
+
+// ---- a cache of built programs, keyed by a number the builder makes from its parameters
+var kx_keys: int[1024];
+var kx_vals: int[1024];
+var kx_nprog: int;
+fn kx_find(key: int) -> *KgProg {
+    for (i in 0..kx_nprog) { if (kx_keys[i] == key) { return kx_vals[i] as *KgProg; } }
+    return null;
+}
+fn kx_put(key: int, p: *KgProg) -> *KgProg {
+    kb_finish(p);
+    if (kx_nprog < 1024) { kx_keys[kx_nprog] = key; kx_vals[kx_nprog] = p as int; kx_nprog++; }
+    return p;
+}
+
+// ---- launching
+fn kx_run(ctx: *KgCtx, p: *KgProg, a: *KgArgs, gx: int, gy: int, gz: int) -> int {
+    let k = kg_kernel(ctx, p);
+    if (k == null) { kg_args_free(a); return -1; }
+    let r = kg_launch(ctx, k, a, gx, gy, gz);
+    kg_args_free(a);
+    return r;
+}
+fn kx_run_1d(ctx: *KgCtx, p: *KgProg, a: *KgArgs, n: int) -> int {
+    let k = kg_kernel(ctx, p);
+    if (k == null) { kg_args_free(a); return -1; }
+    let r = kg_launch_1d(ctx, k, a, n);
+    kg_args_free(a);
+    return r;
+}
+fn kx_check(b: *KgBuf, elems: int, what: *u8) -> int { return ops_check(b, elems, what); }
+
+// ---- activations (shared by the elementwise ops, the GEMM epilogue and the tensor library)
+const ACT_NONE = 0;
+const ACT_RELU = 1;
+const ACT_GELU = 2;
+const ACT_SILU = 3;
+const ACT_TANH = 4;
+const ACT_SIGMOID = 5;
+const ACT_LEAKY = 6;      // leaky relu with slope 0.01
+const ACT_SOFTPLUS = 7;
+
+fn kx_act(p: *KgProg, x: int, act: int) -> int {
+    if (act == ACT_NONE) { return x; }
+    if (act == ACT_RELU) { return kb_max(p, x, kx_f(p, 0.0)); }
+    if (act == ACT_TANH) { return kb_tanh(p, x); }
+    if (act == ACT_SIGMOID) { return kx_div(p, kx_f(p, 1.0), kx_add(p, kx_f(p, 1.0), kb_exp(p, kb_neg(p, x)))); }
+    if (act == ACT_SILU) { return kx_div(p, x, kx_add(p, kx_f(p, 1.0), kb_exp(p, kb_neg(p, x)))); }
+    if (act == ACT_LEAKY) { return kb_select(p, kb_lt(p, x, kx_f(p, 0.0)), kx_mul(p, x, kx_f(p, 0.01)), x); }
+    if (act == ACT_SOFTPLUS) {       // log(1 + e^x), linear above 20 to avoid overflow
+        return kb_select(p, kb_gt(p, x, kx_f(p, 20.0)), x, kb_log(p, kx_add(p, kx_f(p, 1.0), kb_exp(p, x))));
+    }
+    // gelu, tanh approximation: 0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3)))
+    let x3 = kx_mul(p, kx_mul(p, x, x), x);
+    let inner = kx_mul(p, kx_f(p, 0.7978845608028654), kb_fma(p, kx_f(p, 0.044715), x3, x));
+    return kx_mul(p, kx_mul(p, kx_f(p, 0.5), x), kx_add(p, kx_f(p, 1.0), kb_tanh(p, inner)));
+}

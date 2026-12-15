@@ -1,0 +1,83 @@
+// CUDA: the PTX generator and the CUDA backend.  The backend runs on the emulated driver (ptx_emu.kc), which interprets the generated PTX,
+// so this test needs no NVIDIA hardware; on a machine with a CUDA GPU the real device is tested by the other suites as well.
+// Also validated outside this test: `sh tests/validate_ptx.sh` assembles every kernel with NVIDIA's ptxas.
+import "common.kc";
+
+fn has(s: *u8, sub: *u8) -> bool { return strstr(s, sub) != null; }
+
+fn emission() {
+    let p = lin_prog_gemm(0, 1, ACT_GELU, 1); kb_finish(p);
+    let t = kg_emit_ptx(p, 50);
+    t_check("ptx header", has(t, ".version 6.0") && has(t, ".target sm_50") && has(t, ".address_size 64"));
+    t_check("ptx entry point, signature and block size", has(t, ".visible .entry kg_gemm(") && has(t, ".param .u64 b0") && has(t, ".param .f32 s8") && has(t, ".maxntid 16, 16, 1"));
+    t_check("ptx shared memory and barriers", has(t, ".shared .align 4 .b8 sh0[4096];") && has(t, "bar.sync 0;") && has(t, "ld.shared.f32") && has(t, "st.shared.f32"));
+    t_check("ptx fused multiply-add and global accesses", has(t, "fma.rn.f32") && has(t, "ld.global.f32") && has(t, "st.global.f32") && has(t, "ret;"));
+    let k = kg_emit_ptx(p, 30);
+    t_check("a Kepler target is selectable", has(k, ".target sm_30"));
+    let q = nn_prog_softmax(1, 1); kb_finish(q);
+    let u = kg_emit_ptx(q, 50);
+    t_check("softmax uses the hardware exp and log", has(u, "ex2.approx.f32") && has(u, "lg2.approx.f32"));
+    var depth = 0; var bad = 0;
+    for (i in 0..strlen(t)) { if (t[i] == '{') { depth++; } if (t[i] == '}') { depth--; if (depth < 0) { bad++; } } }
+    t_check("braces balance", depth == 0 && bad == 0);
+    // every register used is declared: the highest %uN / %fN index is below the declared count
+    t_check("registers are declared for every instruction", has(t, f".reg .u32 %u<{p->n + 1}>;"));
+    let bad_ptx = pe_parse(".visible .entry k()\n.maxntid 1, 1, 1\n{\n    .reg .u32 %u<2>;\n    bogus.u32 %u0, %u1;\n}\n");
+    t_check("the emulated driver rejects an instruction it does not know", bad_ptx->err != null);
+}
+
+fn backend() {
+    let n = kg_device_count();
+    var ci = -1; for (i in 0..n) { if (kg_device(i)->backend == KG_BE_CUDA) { ci = i; } }
+    t_check("the emulated CUDA device is listed", ci >= 0);
+    if (ci < 0) { return; }
+    t_check("it is named and never the default", strstr(kg_device_name(ci), "emulator") != null && kg_best_device(0) != ci);
+    t_check("kg_open_backend finds it", kg_open_backend(KG_BE_CUDA) != null);
+    let ctx = kg_open(ci);
+    // buffers: write, read, copy, zero
+    let h = alloc(4000) as *u32; for (i in 0..1000) { h[i] = (i * 2654435761) as u32; }
+    let b = kg_buffer_from(ctx, h as *u8, 1000); let c = kg_buffer(ctx, 400); let g = alloc(4000) as *u32;
+    kg_copy(c, 0, b, 40, 400); kg_read(c, 0, g as *u8, 400);
+    var bad = 0; for (i in 0..100) { if (g[i] != h[10 + i]) { bad++; } }
+    kg_zero_range(c, 8, 16); kg_read(c, 0, g as *u8, 400); for (i in 2..6) { if (g[i] != 0) { bad++; } } if (g[1] != h[11]) { bad++; }
+    t_check("buffer write, read, copy and zero", bad == 0);
+    // a launch with buffers and scalars of both kinds
+    let x = kg_buffer(ctx, 4000); kg_fill_f32(ctx, x, 1000, 3.0);
+    let y = kg_buffer(ctx, 4000); kg_fill_f32(ctx, y, 1000, 1.0); kg_axpy_f32(ctx, y, x, 0.5, 1000);
+    let r = alloc(4000) as *f32; kg_read(y, 0, r as *u8, 4000);
+    bad = 0; for (i in 0..1000) { if (r[i] != 2.5) { bad++; } }
+    t_check("axpy through the CUDA backend", bad == 0);
+    // GEMM against the host
+    let M = 37; let N = 29; let K = 21;
+    let ha = alloc(M * K * 4) as *f32; let hb = alloc(K * N * 4) as *f32; for (i in 0..M * K) { ha[i] = (i % 7) as float - 3.0; } for (i in 0..K * N) { hb[i] = (i % 5) as float - 2.0; }
+    let ba = kg_buffer_from(ctx, ha as *u8, M * K); let bb = kg_buffer_from(ctx, hb as *u8, K * N); let bc = kg_buffer(ctx, M * N * 4);
+    kg_gemm_f32(ctx, bc, ba, bb, M, N, K, 0, 0, 1.0, 0.0);
+    let hc = alloc(M * N * 4) as *f32; kg_read(bc, 0, hc as *u8, M * N * 4);
+    bad = 0; for (i in 0..M) { for (j in 0..N) { var acc = 0.0; for (k in 0..K) { acc += ha[i * K + k] * hb[k * N + j]; } if (!t_near(hc[i * N + j], acc, 1e-4)) { bad++; } } }
+    t_check("tiled GEMM through the CUDA backend", bad == 0);
+    // sort, scan, atomics
+    let sn = 700; let hs = alloc(sn * 4) as *f32; for (i in 0..sn) { hs[i] = ((i * 7919) % 1013) as float - 500.0; }
+    let bs = kg_buffer_from(ctx, hs as *u8, sn); kg_sort_f32(ctx, bs, sn); kg_read(bs, 0, hs as *u8, sn * 4);
+    bad = 0; for (i in 1..sn) { if (hs[i - 1] > hs[i]) { bad++; } }
+    t_check("sort through the CUDA backend", bad == 0);
+    let un = 600; let bu = kg_buffer(ctx, un * 4); let bo = kg_buffer(ctx, un * 4); kg_fill_u32(ctx, bu, un, 1); kg_scan_ex_u32(ctx, bo, bu, un);
+    let hu = alloc(un * 4) as *u32; kg_read(bo, 0, hu as *u8, un * 4); bad = 0; for (i in 0..un) { if (hu[i] != i) { bad++; } }
+    t_check("scan through the CUDA backend", bad == 0);
+    // the emulator bounds-checks every access: a kernel that writes past its buffer is caught
+    let p = kb_new("t_oob"); let ob = kb_buf(p, KT_F32, 0); let i = kb_gid(p, 0);
+    kb_store(p, ob, kb_add(p, i, kb_u32(p, 4)), kb_f32(p, 1.0));
+    let small = kg_buffer(ctx, 64);
+    let before = em_oob;
+    let a = kg_args(); kg_arg_buf(a, small);
+    let k = kg_kernel(ctx, p);
+    kg_launch_1d(ctx, k, a, 64); kg_args_free(a); kg_sync(ctx);
+    t_check("out-of-range stores are detected by the emulated driver", em_oob > before);
+    kg_close(ctx);
+}
+
+fn main() -> int {
+    kg_cuda_use_emulator();
+    emission();
+    backend();
+    return t_done();
+}

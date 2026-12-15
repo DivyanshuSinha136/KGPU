@@ -1,0 +1,67 @@
+// 04_nbody -- all-pairs gravity with shared-memory tiling and a barrier: every work-group stages a tile of bodies in
+// workgroup memory.  Prints the total momentum, which must stay (nearly) zero.
+//   kcs run examples/04_nbody.kc
+import "kgpu.kc";
+
+fn main() -> int {
+    let N = 1024; let TILE = 64;
+    let p = kb_new("nbody_step");
+    kb_local_size(p, 64, 1, 1);
+    let pos = kb_buf(p, KT_F32, 1);          // x y z m per body
+    let vel = kb_buf(p, KT_F32, 0);          // vx vy vz _
+    let n = kb_scalar(p, KT_U32); let dt = kb_scalar(p, KT_F32);
+    let sh = kb_shared(p, KT_F32, 64 * 4);
+    let i = kb_gid_linear(p); let t = kb_lid(p, 0);
+    let live = kb_lt(p, i, n);
+    let ii = kb_select(p, live, i, kb_u32(p, 0));
+    let px = kb_load(p, pos, kb_mul(p, ii, kb_u32(p, 4))); let py = kb_load(p, pos, kb_add(p, kb_mul(p, ii, kb_u32(p, 4)), kb_u32(p, 1)));
+    let pz = kb_load(p, pos, kb_add(p, kb_mul(p, ii, kb_u32(p, 4)), kb_u32(p, 2)));
+    let ax = kb_var(p, kb_f32(p, 0.0)); let ay = kb_var(p, kb_f32(p, 0.0)); let az = kb_var(p, kb_f32(p, 0.0));
+    let tile = kb_for_begin(p, kb_u32(p, 0), kb_div(p, kb_add(p, n, kb_u32(p, 63)), kb_u32(p, 64)));
+    // stage 64 bodies (the ones past the end get mass 0)
+    let src = kb_add(p, kb_mul(p, kb_get(p, tile), kb_u32(p, 64)), t);
+    kb_if(p, kb_lt(p, src, n));
+    for (c in 0..4) { kb_sstore(p, sh, kb_add(p, kb_mul(p, t, kb_u32(p, 4)), kb_u32(p, c)), kb_load(p, pos, kb_add(p, kb_mul(p, src, kb_u32(p, 4)), kb_u32(p, c)))); }
+    kb_else(p);
+    for (c in 0..4) { kb_sstore(p, sh, kb_add(p, kb_mul(p, t, kb_u32(p, 4)), kb_u32(p, c)), kb_f32(p, 0.0)); }
+    kb_endif(p);
+    kb_barrier(p);
+    let j = kb_for_begin(p, kb_u32(p, 0), kb_u32(p, 64));
+    let jb = kb_mul(p, kb_get(p, j), kb_u32(p, 4));
+    let dx = kb_sub(p, kb_sload(p, sh, jb), px); let dy = kb_sub(p, kb_sload(p, sh, kb_add(p, jb, kb_u32(p, 1))), py);
+    let dz = kb_sub(p, kb_sload(p, sh, kb_add(p, jb, kb_u32(p, 2))), pz);
+    let m = kb_sload(p, sh, kb_add(p, jb, kb_u32(p, 3)));
+    let d2 = kb_add(p, kb_add(p, kb_add(p, kb_mul(p, dx, dx), kb_mul(p, dy, dy)), kb_mul(p, dz, dz)), kb_f32(p, 0.01));
+    let inv = kb_rsqrt(p, d2);
+    let f = kb_mul(p, kb_mul(p, m, inv), kb_mul(p, inv, inv));
+    kb_set(p, ax, kb_fma(p, dx, f, kb_get(p, ax))); kb_set(p, ay, kb_fma(p, dy, f, kb_get(p, ay))); kb_set(p, az, kb_fma(p, dz, f, kb_get(p, az)));
+    kb_for_end(p, j, kb_u32(p, 1));
+    kb_barrier(p);
+    kb_for_end(p, tile, kb_u32(p, 1));
+    kb_if(p, live);
+    let vb = kb_mul(p, i, kb_u32(p, 4));
+    kb_store(p, vel, vb, kb_fma(p, kb_get(p, ax), dt, kb_load(p, vel, vb)));
+    kb_store(p, vel, kb_add(p, vb, kb_u32(p, 1)), kb_fma(p, kb_get(p, ay), dt, kb_load(p, vel, kb_add(p, vb, kb_u32(p, 1)))));
+    kb_store(p, vel, kb_add(p, vb, kb_u32(p, 2)), kb_fma(p, kb_get(p, az), dt, kb_load(p, vel, kb_add(p, vb, kb_u32(p, 2)))));
+    kb_endif(p);
+
+    let ctx = kg_open_best();
+    println("running on", kg_describe(ctx));
+    let hp = alloc(N * 16) as *f32; let hv = alloc(N * 16) as *f32;
+    var seed = 1;
+    for (b in 0..N) {
+        for (c in 0..3) { seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF; hp[b * 4 + c] = ((seed >> 8) % 2000) as float / 1000.0 - 1.0; hv[b * 4 + c] = 0.0; }
+        hp[b * 4 + 3] = 1.0 / N; hv[b * 4 + 3] = 0.0;
+    }
+    let bp = kg_buffer_from(ctx, hp as *u8, N * 4); let bv = kg_buffer_from(ctx, hv as *u8, N * 4);
+    let k = kg_kernel(ctx, p);
+    if (k == null) { println(kg_error()); return 1; }
+    let a = kg_args(); kg_arg_buf(a, bp); kg_arg_buf(a, bv); kg_arg_u32(a, N); kg_arg_f32(a, 0.01);
+    kg_launch_1d(ctx, k, a, N);
+    kg_read(bv, 0, hv as *u8, N * 16);
+    var mx = 0.0; var my = 0.0; var mz = 0.0;
+    for (b in 0..N) { mx += hv[b * 4] * hp[b * 4 + 3]; my += hv[b * 4 + 1] * hp[b * 4 + 3]; mz += hv[b * 4 + 2] * hp[b * 4 + 3]; }
+    println(f"after one step, total momentum = ({mx}, {my}, {mz})   (should be ~0)");
+    kg_close(ctx);
+    return 0;
+}

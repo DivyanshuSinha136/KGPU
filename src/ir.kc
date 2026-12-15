@@ -1,0 +1,599 @@
+// ir.kc -- KGIR, the portable compute-kernel language of kgpu, and its builder.
+//
+// A kernel is written once with the `kb_*` builder calls (plain KingCobra) and then compiled for whichever device is present:
+// the CPU interpreter, OpenCL C, SPIR-V (Vulkan) or Metal Shading Language.  KGIR is small on purpose: 32-bit integers,
+// bool and f32 values; storage buffers of 32-bit elements; workgroup (shared) memory; atomics; structured control flow
+// (if/else, loop + break_if, return_if); barriers.  A value is the index of the instruction that made it.
+// Author: Divyanshu Sinha (MIT License)
+import "util.kc";
+
+// ---- value types
+const KT_BOOL = 1;
+const KT_I32 = 2;
+const KT_U32 = 3;
+const KT_F32 = 4;
+
+// ---- opcodes
+const K_CONST = 1;      // imm = bits (f32: IEEE bits; bool: 0/1)
+const K_BUF = 2;        // storage buffer handle: imm = binding index, ty = element type
+const K_SHARED = 3;     // workgroup array handle: imm = index, ty = element type
+const K_PARAM = 4;      // scalar argument: imm = index
+const K_BUILTIN = 5;    // imm = KB_*
+const K_VAR = 10;       // mutable local: a = initial value
+const K_GET = 11;       // a = variable
+const K_SET = 12;       // a = variable, b = value
+const K_ADD = 20;
+const K_SUB = 21;
+const K_MUL = 22;
+const K_DIV = 23;
+const K_REM = 24;
+const K_MIN = 25;
+const K_MAX = 26;
+const K_AND = 27;
+const K_OR = 28;
+const K_XOR = 29;
+const K_SHL = 30;
+const K_SHR = 31;
+const K_EQ = 32;
+const K_NE = 33;
+const K_LT = 34;
+const K_LE = 35;
+const K_GT = 36;
+const K_GE = 37;
+const K_LAND = 38;
+const K_LOR = 39;
+const K_NEG = 40;
+const K_NOT = 41;
+const K_LNOT = 42;
+const K_ABS = 43;
+const K_CAST = 44;      // ty = target type
+const K_SELECT = 45;    // a = condition, b = then, c = else
+const K_BITCAST = 46;   // ty = target type (i32 / u32 / f32), same bits
+const K_POPC = 47;      // population count (i32 / u32)
+const K_CLZ = 48;       // count leading zeros (32 for 0)
+const K_CTZ = 49;       // count trailing zeros (32 for 0)
+const K_SQRT = 50;
+const K_RSQRT = 51;
+const K_SIN = 52;
+const K_COS = 53;
+const K_TAN = 54;
+const K_EXP = 55;
+const K_LOG = 56;
+const K_EXP2 = 57;
+const K_LOG2 = 58;
+const K_FLOOR = 59;
+const K_CEIL = 60;
+const K_TRUNC = 61;
+const K_TANH = 62;
+const K_ROUND = 63;
+const K_ASIN = 64;
+const K_ACOS = 65;
+const K_ATAN = 66;
+const K_POW = 70;
+const K_ATAN2 = 71;
+const K_FMA = 72;
+const K_SINH = 73;
+const K_COSH = 74;
+const K_SIGN = 75;      // -1, 0 or 1
+const K_FRACT = 76;     // x - floor(x), always below 1
+const K_ISNAN = 77;     // f32 -> bool
+const K_ISINF = 78;     // f32 -> bool
+const K_LOAD = 80;      // a = buffer, b = index
+const K_STORE = 81;     // a = buffer, b = index, c = value
+const K_SLOAD = 82;     // a = shared, b = index
+const K_SSTORE = 83;
+const K_ATOM_ADD = 90;  // a = buffer, b = index, c = value -> old value (i32/u32 buffers)
+const K_ATOM_MIN = 91;
+const K_ATOM_MAX = 92;
+const K_ATOM_AND = 93;
+const K_ATOM_OR = 94;
+const K_ATOM_XOR = 95;
+const K_ATOM_XCHG = 96;
+const K_ATOM_CAS = 97;  // a = buffer, b = index, c = compare, d = new value -> old value
+const K_IF = 100;       // a = condition; c = else (or endif) index, d = endif index
+const K_ELSE = 101;
+const K_ENDIF = 102;
+const K_LOOP = 103;     // d = endloop index
+const K_ENDLOOP = 104;  // d = loop index
+const K_BREAKIF = 105;  // a = condition; d = endloop index
+const K_RETIF = 106;
+const K_BARRIER = 107;
+
+// ---- builtins (K_BUILTIN imm)
+const KB_GID = 0;       // + dim : global invocation id
+const KB_LID = 3;       // + dim : local invocation id
+const KB_GROUP = 6;     // + dim : workgroup id
+const KB_NGROUPS = 9;   // + dim : number of workgroups
+
+const KG_MAX_BUFS = 8;
+const KG_MAX_SCALARS = 16;
+const KG_MAX_SHARED = 8;
+const KG_MAX_SHARED_BYTES = 32768;
+
+struct KgIns { op: int, ty: int, a: int, b: int, c: int, d: int, imm: int }
+
+struct KgProg {
+    name: *u8,
+    ins: *KgIns, n: int, cap: int,
+    nbuf: int, buf_ty: int[8], buf_ro: int[8], buf_atomic: int[8],
+    nsc: int, sc_ty: int[16],
+    nsh: int, sh_ty: int[8], sh_len: int[8],
+    lx: int, ly: int, lz: int,
+    has_barrier: int, has_atomic: int,
+    depth: int, finished: int, err: *u8, hash: int
+}
+
+fn kb_fail(p: *KgProg, msg: *u8) {
+    if (p->err == null) { p->err = msg; kg_set_error(msg); }
+}
+
+fn kb_new(name: *u8) -> *KgProg {
+    let p = alloc(sizeof(KgProg)) as *KgProg;
+    p->name = strdup(name);
+    p->cap = 64; p->ins = alloc(p->cap * sizeof(KgIns)) as *KgIns;
+    p->lx = 64; p->ly = 1; p->lz = 1;
+    return p;
+}
+
+fn kb_free(p: *KgProg) { free(p->ins as *u8); free(p->name); free(p as *u8); }
+
+/// an independent copy of a (finished) program: kernels keep their own copy, so a program may be freed after kg_kernel
+fn kb_clone(p: *KgProg) -> *KgProg {
+    let q = alloc(sizeof(KgProg)) as *KgProg;
+    memcpy(q as *u8, p as *u8, sizeof(KgProg));
+    q->name = strdup(p->name);
+    q->cap = p->n + 1;
+    q->ins = alloc(q->cap * sizeof(KgIns)) as *KgIns;
+    memcpy(q->ins as *u8, p->ins as *u8, p->n * sizeof(KgIns));
+    return q;
+}
+/// the same kernel? (name, signature, work-group size and every instruction)
+fn kb_equal(a: *KgProg, b: *KgProg) -> bool {
+    if (a->hash != b->hash || a->n != b->n || a->nbuf != b->nbuf || a->nsc != b->nsc || a->nsh != b->nsh) { return false; }
+    if (a->lx != b->lx || a->ly != b->ly || a->lz != b->lz || strcmp(a->name, b->name) != 0) { return false; }
+    for (i in 0..a->nbuf) { if (a->buf_ty[i] != b->buf_ty[i] || a->buf_ro[i] != b->buf_ro[i]) { return false; } }
+    for (i in 0..a->nsc) { if (a->sc_ty[i] != b->sc_ty[i]) { return false; } }
+    for (i in 0..a->nsh) { if (a->sh_ty[i] != b->sh_ty[i] || a->sh_len[i] != b->sh_len[i]) { return false; } }
+    return memcmp(a->ins as *u8, b->ins as *u8, a->n * sizeof(KgIns)) == 0;
+}
+
+fn kb_emit(p: *KgProg, op: int, ty: int, a: int, b: int, c: int, d: int, imm: int) -> int {
+    if (p->n >= p->cap) {
+        let nc = p->cap * 2;
+        let np = alloc(nc * sizeof(KgIns)) as *KgIns;
+        memcpy(np as *u8, p->ins as *u8, p->n * sizeof(KgIns));
+        free(p->ins as *u8);
+        p->ins = np; p->cap = nc;
+    }
+    let i = p->n;
+    let q = &p->ins[i];
+    q->op = op; q->ty = ty; q->a = a; q->b = b; q->c = c; q->d = d; q->imm = imm;
+    p->n++;
+    return i;
+}
+
+fn kb_ty(p: *KgProg, v: int) -> int {
+    if (v < 0 || v >= p->n) { kb_fail(p, "kgir: a value id is out of range"); return KT_I32; }
+    return p->ins[v].ty;
+}
+fn kb_is_int(t: int) -> bool { return t == KT_I32 || t == KT_U32; }
+fn kb_is_num(t: int) -> bool { return t == KT_I32 || t == KT_U32 || t == KT_F32; }
+
+/// work-group size (compile-time constant; dispatch counts work-groups)
+fn kb_local_size(p: *KgProg, x: int, y: int, z: int) {
+    if (x < 1 || y < 1 || z < 1 || x * y * z > 1024) { kb_fail(p, "kgir: the work-group size must be 1..1024 invocations in total"); return; }
+    p->lx = x; p->ly = y; p->lz = z;
+}
+
+// ---- parameters: buffers get binding indices in declaration order, scalars argument indices
+fn kb_buf(p: *KgProg, elem_ty: int, readonly: int) -> int {
+    if (p->nbuf >= KG_MAX_BUFS) { kb_fail(p, "kgir: too many buffer parameters (max 8)"); return 0; }
+    if (!kb_is_num(elem_ty)) { kb_fail(p, "kgir: a buffer holds i32, u32 or f32"); return 0; }
+    p->buf_ty[p->nbuf] = elem_ty; p->buf_ro[p->nbuf] = readonly;
+    p->nbuf++;
+    return kb_emit(p, K_BUF, elem_ty, 0, 0, 0, 0, p->nbuf - 1);
+}
+fn kb_scalar(p: *KgProg, ty: int) -> int {
+    if (p->nsc >= KG_MAX_SCALARS) { kb_fail(p, "kgir: too many scalar parameters (max 16)"); return 0; }
+    if (!kb_is_num(ty)) { kb_fail(p, "kgir: a scalar parameter is i32, u32 or f32"); return 0; }
+    p->sc_ty[p->nsc] = ty;
+    p->nsc++;
+    return kb_emit(p, K_PARAM, ty, 0, 0, 0, 0, p->nsc - 1);
+}
+fn kb_shared(p: *KgProg, ty: int, len: int) -> int {
+    if (p->nsh >= KG_MAX_SHARED || len < 1) { kb_fail(p, "kgir: bad shared array"); return 0; }
+    if (!kb_is_num(ty)) { kb_fail(p, "kgir: a shared array holds i32, u32 or f32"); return 0; }
+    var total = len * 4;
+    for (i in 0..p->nsh) { total = total + p->sh_len[i] * 4; }
+    if (total > KG_MAX_SHARED_BYTES) { kb_fail(p, "kgir: shared memory is limited to 32 KiB per work-group"); return 0; }
+    p->sh_ty[p->nsh] = ty; p->sh_len[p->nsh] = len;
+    p->nsh++;
+    return kb_emit(p, K_SHARED, ty, 0, 0, 0, 0, p->nsh - 1);
+}
+
+// ---- constants and builtins
+fn kb_i32(p: *KgProg, v: int) -> int { return kb_emit(p, K_CONST, KT_I32, 0, 0, 0, 0, kg_s32(v)); }
+fn kb_u32(p: *KgProg, v: int) -> int { return kb_emit(p, K_CONST, KT_U32, 0, 0, 0, 0, kg_u32(v)); }
+fn kb_f32(p: *KgProg, x: float) -> int { return kb_emit(p, K_CONST, KT_F32, 0, 0, 0, 0, kg_f32bits(x)); }
+fn kb_bool(p: *KgProg, v: int) -> int { return kb_emit(p, K_CONST, KT_BOOL, 0, 0, 0, 0, v != 0 ? 1 : 0); }
+fn kb_gid(p: *KgProg, dim: int) -> int { return kb_emit(p, K_BUILTIN, KT_U32, 0, 0, 0, 0, KB_GID + dim); }
+fn kb_lid(p: *KgProg, dim: int) -> int { return kb_emit(p, K_BUILTIN, KT_U32, 0, 0, 0, 0, KB_LID + dim); }
+fn kb_group(p: *KgProg, dim: int) -> int { return kb_emit(p, K_BUILTIN, KT_U32, 0, 0, 0, 0, KB_GROUP + dim); }
+fn kb_ngroups(p: *KgProg, dim: int) -> int { return kb_emit(p, K_BUILTIN, KT_U32, 0, 0, 0, 0, KB_NGROUPS + dim); }
+fn kb_lsize(p: *KgProg, dim: int) -> int { return kb_u32(p, dim == 0 ? p->lx : (dim == 1 ? p->ly : p->lz)); }
+/// the linear work-group index and global invocation index of a kernel launched with kg_launch_1d, which folds a long 1D
+/// launch into a 2D grid when the device limits the number of work-groups per dimension
+fn kb_group_linear(p: *KgProg) -> int { return kb_add(p, kb_group(p, 0), kb_mul(p, kb_group(p, 1), kb_ngroups(p, 0))); }
+fn kb_gid_linear(p: *KgProg) -> int { return kb_add(p, kb_mul(p, kb_group_linear(p), kb_lsize(p, 0)), kb_lid(p, 0)); }
+fn kb_gsize(p: *KgProg, dim: int) -> int { return kb_mul(p, kb_ngroups(p, dim), kb_lsize(p, dim)); }
+
+// ---- arithmetic (both operands must have the same type; the result has it too)
+fn kb_bin(p: *KgProg, op: int, a: int, b: int) -> int {
+    let ta = kb_ty(p, a);
+    if (ta != kb_ty(p, b)) { kb_fail(p, "kgir: the operands of a binary operation differ in type"); return a; }
+    if (ta == KT_BOOL) { kb_fail(p, "kgir: arithmetic on a bool (use land/lor/lnot)"); return a; }
+    if (op >= K_AND && op <= K_SHR && ta == KT_F32) { kb_fail(p, "kgir: bit operations need integers"); return a; }
+    return kb_emit(p, op, ta, a, b, 0, 0, 0);
+}
+fn kb_add(p: *KgProg, a: int, b: int) -> int { return kb_bin(p, K_ADD, a, b); }
+fn kb_sub(p: *KgProg, a: int, b: int) -> int { return kb_bin(p, K_SUB, a, b); }
+fn kb_mul(p: *KgProg, a: int, b: int) -> int { return kb_bin(p, K_MUL, a, b); }
+fn kb_div(p: *KgProg, a: int, b: int) -> int { return kb_bin(p, K_DIV, a, b); }
+fn kb_rem(p: *KgProg, a: int, b: int) -> int { return kb_bin(p, K_REM, a, b); }
+fn kb_min(p: *KgProg, a: int, b: int) -> int { return kb_bin(p, K_MIN, a, b); }
+fn kb_max(p: *KgProg, a: int, b: int) -> int { return kb_bin(p, K_MAX, a, b); }
+fn kb_and(p: *KgProg, a: int, b: int) -> int { return kb_bin(p, K_AND, a, b); }
+fn kb_or(p: *KgProg, a: int, b: int) -> int { return kb_bin(p, K_OR, a, b); }
+fn kb_xor(p: *KgProg, a: int, b: int) -> int { return kb_bin(p, K_XOR, a, b); }
+fn kb_shl(p: *KgProg, a: int, b: int) -> int { return kb_bin(p, K_SHL, a, b); }
+fn kb_shr(p: *KgProg, a: int, b: int) -> int { return kb_bin(p, K_SHR, a, b); }
+fn kb_clamp(p: *KgProg, x: int, lo: int, hi: int) -> int { return kb_min(p, kb_max(p, x, lo), hi); }
+
+fn kb_cmp(p: *KgProg, op: int, a: int, b: int) -> int {
+    let ta = kb_ty(p, a);
+    if (ta != kb_ty(p, b)) { kb_fail(p, "kgir: the operands of a comparison differ in type"); return a; }
+    if (ta == KT_BOOL && op != K_EQ && op != K_NE) { kb_fail(p, "kgir: ordering comparison on bools"); return a; }
+    return kb_emit(p, op, KT_BOOL, a, b, 0, 0, 0);
+}
+fn kb_eq(p: *KgProg, a: int, b: int) -> int { return kb_cmp(p, K_EQ, a, b); }
+fn kb_ne(p: *KgProg, a: int, b: int) -> int { return kb_cmp(p, K_NE, a, b); }
+fn kb_lt(p: *KgProg, a: int, b: int) -> int { return kb_cmp(p, K_LT, a, b); }
+fn kb_le(p: *KgProg, a: int, b: int) -> int { return kb_cmp(p, K_LE, a, b); }
+fn kb_gt(p: *KgProg, a: int, b: int) -> int { return kb_cmp(p, K_GT, a, b); }
+fn kb_ge(p: *KgProg, a: int, b: int) -> int { return kb_cmp(p, K_GE, a, b); }
+
+fn kb_land(p: *KgProg, a: int, b: int) -> int {
+    if (kb_ty(p, a) != KT_BOOL || kb_ty(p, b) != KT_BOOL) { kb_fail(p, "kgir: land needs bools"); return a; }
+    return kb_emit(p, K_LAND, KT_BOOL, a, b, 0, 0, 0);
+}
+fn kb_lor(p: *KgProg, a: int, b: int) -> int {
+    if (kb_ty(p, a) != KT_BOOL || kb_ty(p, b) != KT_BOOL) { kb_fail(p, "kgir: lor needs bools"); return a; }
+    return kb_emit(p, K_LOR, KT_BOOL, a, b, 0, 0, 0);
+}
+fn kb_lnot(p: *KgProg, a: int) -> int {
+    if (kb_ty(p, a) != KT_BOOL) { kb_fail(p, "kgir: lnot needs a bool"); return a; }
+    return kb_emit(p, K_LNOT, KT_BOOL, a, 0, 0, 0, 0);
+}
+fn kb_neg(p: *KgProg, a: int) -> int {
+    let t = kb_ty(p, a);
+    if (t == KT_BOOL) { kb_fail(p, "kgir: neg of a bool"); return a; }
+    return kb_emit(p, K_NEG, t, a, 0, 0, 0, 0);
+}
+fn kb_not(p: *KgProg, a: int) -> int {
+    if (!kb_is_int(kb_ty(p, a))) { kb_fail(p, "kgir: bitwise not needs an integer"); return a; }
+    return kb_emit(p, K_NOT, kb_ty(p, a), a, 0, 0, 0, 0);
+}
+fn kb_abs(p: *KgProg, a: int) -> int {
+    let t = kb_ty(p, a);
+    if (t == KT_BOOL) { kb_fail(p, "kgir: abs of a bool"); return a; }
+    return kb_emit(p, K_ABS, t, a, 0, 0, 0, 0);
+}
+fn kb_cast(p: *KgProg, ty: int, a: int) -> int {
+    if (kb_ty(p, a) == ty) { return a; }
+    return kb_emit(p, K_CAST, ty, a, 0, 0, 0, 0);
+}
+fn kb_select(p: *KgProg, c: int, a: int, b: int) -> int {
+    if (kb_ty(p, c) != KT_BOOL) { kb_fail(p, "kgir: select needs a bool condition"); return a; }
+    if (kb_ty(p, a) != kb_ty(p, b)) { kb_fail(p, "kgir: select arms differ in type"); return a; }
+    return kb_emit(p, K_SELECT, kb_ty(p, a), c, a, b, 0, 0);
+}
+
+/// reinterpret the bits of a 32-bit value as another 32-bit type (f32 <-> u32 <-> i32)
+fn kb_bitcast(p: *KgProg, ty: int, a: int) -> int {
+    let f = kb_ty(p, a);
+    if (f == KT_BOOL || ty == KT_BOOL || !kb_is_num(ty)) { kb_fail(p, "kgir: bitcast works between i32, u32 and f32"); return a; }
+    if (f == ty) { return a; }
+    return kb_emit(p, K_BITCAST, ty, a, 0, 0, 0, 0);
+}
+fn kb_bits1(p: *KgProg, op: int, a: int) -> int {
+    if (!kb_is_int(kb_ty(p, a))) { kb_fail(p, "kgir: popcount / clz / ctz need an integer"); return a; }
+    return kb_emit(p, op, kb_ty(p, a), a, 0, 0, 0, 0);
+}
+fn kb_popcount(p: *KgProg, a: int) -> int { return kb_bits1(p, K_POPC, a); }
+fn kb_clz(p: *KgProg, a: int) -> int { return kb_bits1(p, K_CLZ, a); }
+fn kb_ctz(p: *KgProg, a: int) -> int { return kb_bits1(p, K_CTZ, a); }
+/// rotate left / right by n bits (n taken mod 32); x and n must be integers of the same type
+fn kb_rotl(p: *KgProg, x: int, n: int) -> int {
+    let m = kb_and(p, n, kb_cast(p, kb_ty(p, n), kb_u32(p, 31)));
+    let r = kb_and(p, kb_sub(p, kb_cast(p, kb_ty(p, n), kb_u32(p, 32)), m), kb_cast(p, kb_ty(p, n), kb_u32(p, 31)));
+    return kb_or(p, kb_shl(p, x, m), kb_shr(p, x, r));
+}
+fn kb_rotr(p: *KgProg, x: int, n: int) -> int { return kb_rotl(p, x, kb_neg(p, n)); }
+
+// ---- f32 math
+fn kb_fn1(p: *KgProg, op: int, a: int) -> int {
+    if (kb_ty(p, a) != KT_F32) { kb_fail(p, "kgir: this math function needs an f32"); return a; }
+    return kb_emit(p, op, KT_F32, a, 0, 0, 0, 0);
+}
+fn kb_sqrt(p: *KgProg, a: int) -> int { return kb_fn1(p, K_SQRT, a); }
+fn kb_rsqrt(p: *KgProg, a: int) -> int { return kb_fn1(p, K_RSQRT, a); }
+fn kb_sin(p: *KgProg, a: int) -> int { return kb_fn1(p, K_SIN, a); }
+fn kb_cos(p: *KgProg, a: int) -> int { return kb_fn1(p, K_COS, a); }
+fn kb_tan(p: *KgProg, a: int) -> int { return kb_fn1(p, K_TAN, a); }
+fn kb_exp(p: *KgProg, a: int) -> int { return kb_fn1(p, K_EXP, a); }
+fn kb_log(p: *KgProg, a: int) -> int { return kb_fn1(p, K_LOG, a); }
+fn kb_exp2(p: *KgProg, a: int) -> int { return kb_fn1(p, K_EXP2, a); }
+fn kb_log2(p: *KgProg, a: int) -> int { return kb_fn1(p, K_LOG2, a); }
+fn kb_floor(p: *KgProg, a: int) -> int { return kb_fn1(p, K_FLOOR, a); }
+fn kb_ceil(p: *KgProg, a: int) -> int { return kb_fn1(p, K_CEIL, a); }
+fn kb_trunc(p: *KgProg, a: int) -> int { return kb_fn1(p, K_TRUNC, a); }
+fn kb_round(p: *KgProg, a: int) -> int { return kb_fn1(p, K_ROUND, a); }
+fn kb_tanh(p: *KgProg, a: int) -> int { return kb_fn1(p, K_TANH, a); }
+fn kb_asin(p: *KgProg, a: int) -> int { return kb_fn1(p, K_ASIN, a); }
+fn kb_acos(p: *KgProg, a: int) -> int { return kb_fn1(p, K_ACOS, a); }
+fn kb_atan(p: *KgProg, a: int) -> int { return kb_fn1(p, K_ATAN, a); }
+fn kb_sinh(p: *KgProg, a: int) -> int { return kb_fn1(p, K_SINH, a); }
+fn kb_cosh(p: *KgProg, a: int) -> int { return kb_fn1(p, K_COSH, a); }
+fn kb_sign(p: *KgProg, a: int) -> int { return kb_fn1(p, K_SIGN, a); }
+fn kb_fract(p: *KgProg, a: int) -> int { return kb_fn1(p, K_FRACT, a); }
+fn kb_isnan(p: *KgProg, a: int) -> int {
+    if (kb_ty(p, a) != KT_F32) { kb_fail(p, "kgir: isnan needs an f32"); return a; }
+    return kb_emit(p, K_ISNAN, KT_BOOL, a, 0, 0, 0, 0);
+}
+fn kb_isinf(p: *KgProg, a: int) -> int {
+    if (kb_ty(p, a) != KT_F32) { kb_fail(p, "kgir: isinf needs an f32"); return a; }
+    return kb_emit(p, K_ISINF, KT_BOOL, a, 0, 0, 0, 0);
+}
+/// a*(1-t) + b*t, step(edge, x) (0 below the edge, else 1), clamp to [0, 1], x*x
+fn kb_mix(p: *KgProg, a: int, b: int, t: int) -> int { return kb_fma(p, kb_sub(p, b, a), t, a); }
+fn kb_step(p: *KgProg, edge: int, x: int) -> int { return kb_select(p, kb_lt(p, x, edge), kb_f32(p, 0.0), kb_f32(p, 1.0)); }
+fn kb_saturate(p: *KgProg, x: int) -> int { return kb_min(p, kb_max(p, x, kb_f32(p, 0.0)), kb_f32(p, 1.0)); }
+fn kb_square(p: *KgProg, x: int) -> int { return kb_mul(p, x, x); }
+fn kb_pow(p: *KgProg, a: int, b: int) -> int {
+    if (kb_ty(p, a) != KT_F32 || kb_ty(p, b) != KT_F32) { kb_fail(p, "kgir: pow needs f32 operands"); return a; }
+    return kb_emit(p, K_POW, KT_F32, a, b, 0, 0, 0);
+}
+fn kb_atan2(p: *KgProg, y: int, x: int) -> int {
+    if (kb_ty(p, y) != KT_F32 || kb_ty(p, x) != KT_F32) { kb_fail(p, "kgir: atan2 needs f32 operands"); return y; }
+    return kb_emit(p, K_ATAN2, KT_F32, y, x, 0, 0, 0);
+}
+fn kb_fma(p: *KgProg, a: int, b: int, c: int) -> int {
+    if (kb_ty(p, a) != KT_F32 || kb_ty(p, b) != KT_F32 || kb_ty(p, c) != KT_F32) { kb_fail(p, "kgir: fma needs f32 operands"); return a; }
+    return kb_emit(p, K_FMA, KT_F32, a, b, c, 0, 0);
+}
+
+// ---- memory
+fn kb_load(p: *KgProg, buf: int, idx: int) -> int {
+    if (p->ins[buf].op != K_BUF) { kb_fail(p, "kgir: load needs a buffer"); return 0; }
+    if (!kb_is_int(kb_ty(p, idx))) { kb_fail(p, "kgir: an index must be i32 or u32"); return 0; }
+    return kb_emit(p, K_LOAD, p->ins[buf].ty, buf, idx, 0, 0, 0);
+}
+fn kb_store(p: *KgProg, buf: int, idx: int, v: int) {
+    if (p->ins[buf].op != K_BUF) { kb_fail(p, "kgir: store needs a buffer"); return; }
+    if (p->buf_ro[p->ins[buf].imm] != 0) { kb_fail(p, "kgir: store into a read-only buffer"); return; }
+    if (!kb_is_int(kb_ty(p, idx))) { kb_fail(p, "kgir: an index must be i32 or u32"); return; }
+    if (kb_ty(p, v) != p->ins[buf].ty) { kb_fail(p, "kgir: stored value and buffer element differ in type"); return; }
+    kb_emit(p, K_STORE, 0, buf, idx, v, 0, 0);
+}
+fn kb_sload(p: *KgProg, sh: int, idx: int) -> int {
+    if (p->ins[sh].op != K_SHARED) { kb_fail(p, "kgir: sload needs a shared array"); return 0; }
+    if (!kb_is_int(kb_ty(p, idx))) { kb_fail(p, "kgir: an index must be i32 or u32"); return 0; }
+    return kb_emit(p, K_SLOAD, p->ins[sh].ty, sh, idx, 0, 0, 0);
+}
+fn kb_sstore(p: *KgProg, sh: int, idx: int, v: int) {
+    if (p->ins[sh].op != K_SHARED) { kb_fail(p, "kgir: sstore needs a shared array"); return; }
+    if (!kb_is_int(kb_ty(p, idx))) { kb_fail(p, "kgir: an index must be i32 or u32"); return; }
+    if (kb_ty(p, v) != p->ins[sh].ty) { kb_fail(p, "kgir: stored value and shared element differ in type"); return; }
+    kb_emit(p, K_SSTORE, 0, sh, idx, v, 0, 0);
+}
+fn kb_atomic(p: *KgProg, op: int, buf: int, idx: int, v: int) -> int {
+    if (p->ins[buf].op != K_BUF) { kb_fail(p, "kgir: an atomic needs a buffer"); return 0; }
+    let t = p->ins[buf].ty;
+    if (!kb_is_int(t)) { kb_fail(p, "kgir: atomics work on i32 and u32 buffers"); return 0; }
+    if (p->buf_ro[p->ins[buf].imm] != 0) { kb_fail(p, "kgir: atomic on a read-only buffer"); return 0; }
+    if (kb_ty(p, v) != t) { kb_fail(p, "kgir: atomic operand and buffer element differ in type"); return 0; }
+    p->has_atomic = 1; p->buf_atomic[p->ins[buf].imm] = 1;
+    return kb_emit(p, op, t, buf, idx, v, 0, 0);
+}
+fn kb_atomic_add(p: *KgProg, buf: int, idx: int, v: int) -> int { return kb_atomic(p, K_ATOM_ADD, buf, idx, v); }
+fn kb_atomic_min(p: *KgProg, buf: int, idx: int, v: int) -> int { return kb_atomic(p, K_ATOM_MIN, buf, idx, v); }
+fn kb_atomic_max(p: *KgProg, buf: int, idx: int, v: int) -> int { return kb_atomic(p, K_ATOM_MAX, buf, idx, v); }
+fn kb_atomic_and(p: *KgProg, buf: int, idx: int, v: int) -> int { return kb_atomic(p, K_ATOM_AND, buf, idx, v); }
+fn kb_atomic_or(p: *KgProg, buf: int, idx: int, v: int) -> int { return kb_atomic(p, K_ATOM_OR, buf, idx, v); }
+fn kb_atomic_xor(p: *KgProg, buf: int, idx: int, v: int) -> int { return kb_atomic(p, K_ATOM_XOR, buf, idx, v); }
+fn kb_atomic_xchg(p: *KgProg, buf: int, idx: int, v: int) -> int { return kb_atomic(p, K_ATOM_XCHG, buf, idx, v); }
+fn kb_atomic_cas(p: *KgProg, buf: int, idx: int, cmp: int, v: int) -> int {
+    let r = kb_atomic(p, K_ATOM_CAS, buf, idx, cmp);
+    if (r == 0) { return 0; }
+    if (kb_ty(p, v) != p->ins[buf].ty) { kb_fail(p, "kgir: cas operand and buffer element differ in type"); return 0; }
+    p->ins[r].d = v;
+    return r;
+}
+
+// ---- mutable locals
+fn kb_var(p: *KgProg, init: int) -> int { return kb_emit(p, K_VAR, kb_ty(p, init), init, 0, 0, 0, 0); }
+fn kb_get(p: *KgProg, v: int) -> int {
+    if (p->ins[v].op != K_VAR) { kb_fail(p, "kgir: get needs a variable"); return 0; }
+    return kb_emit(p, K_GET, p->ins[v].ty, v, 0, 0, 0, 0);
+}
+fn kb_set(p: *KgProg, v: int, x: int) {
+    if (p->ins[v].op != K_VAR) { kb_fail(p, "kgir: set needs a variable"); return; }
+    if (p->ins[v].ty != kb_ty(p, x)) { kb_fail(p, "kgir: assigned value and variable differ in type"); return; }
+    kb_emit(p, K_SET, 0, v, x, 0, 0, 0);
+}
+
+// ---- structured control flow
+fn kb_if(p: *KgProg, c: int) {
+    if (kb_ty(p, c) != KT_BOOL) { kb_fail(p, "kgir: if needs a bool"); return; }
+    kb_emit(p, K_IF, 0, c, 0, 0, 0, 0); p->depth++;
+}
+fn kb_else(p: *KgProg) { kb_emit(p, K_ELSE, 0, 0, 0, 0, 0, 0); }
+fn kb_endif(p: *KgProg) { kb_emit(p, K_ENDIF, 0, 0, 0, 0, 0, 0); p->depth--; }
+fn kb_loop(p: *KgProg) { kb_emit(p, K_LOOP, 0, 0, 0, 0, 0, 0); p->depth++; }
+fn kb_endloop(p: *KgProg) { kb_emit(p, K_ENDLOOP, 0, 0, 0, 0, 0, 0); p->depth--; }
+fn kb_break_if(p: *KgProg, c: int) {
+    if (kb_ty(p, c) != KT_BOOL) { kb_fail(p, "kgir: break_if needs a bool"); return; }
+    kb_emit(p, K_BREAKIF, 0, c, 0, 0, 0, 0);
+}
+fn kb_return_if(p: *KgProg, c: int) {
+    if (kb_ty(p, c) != KT_BOOL) { kb_fail(p, "kgir: return_if needs a bool"); return; }
+    kb_emit(p, K_RETIF, 0, c, 0, 0, 0, 0);
+}
+/// workgroup barrier: every invocation of the group reaches it, and shared and buffer writes before it are visible after it.
+/// It must be in uniform control flow (not under a condition that differs between invocations).
+fn kb_barrier(p: *KgProg) { p->has_barrier = 1; kb_emit(p, K_BARRIER, 0, 0, 0, 0, 0, 0); }
+
+/// `for (v = lo; v < hi; v += step)`: kb_for_begin returns the loop variable, kb_for_end(step) closes the loop.
+fn kb_for_begin(p: *KgProg, lo: int, hi: int) -> int {
+    let v = kb_var(p, lo);
+    kb_loop(p);
+    kb_break_if(p, kb_ge(p, kb_get(p, v), hi));
+    return v;
+}
+fn kb_for_end(p: *KgProg, v: int, step: int) {
+    kb_set(p, v, kb_add(p, kb_get(p, v), step));
+    kb_endloop(p);
+}
+
+// ---- validation and linking: balanced structure, jump targets, scoping of values
+fn kb_op_name(op: int) -> *u8 {
+    return match (op) {
+        K_CONST => "const", K_BUF => "buf", K_SHARED => "shared", K_PARAM => "param", K_BUILTIN => "builtin",
+        K_VAR => "var", K_GET => "get", K_SET => "set",
+        K_ADD => "add", K_SUB => "sub", K_MUL => "mul", K_DIV => "div", K_REM => "rem", K_MIN => "min", K_MAX => "max",
+        K_AND => "and", K_OR => "or", K_XOR => "xor", K_SHL => "shl", K_SHR => "shr",
+        K_EQ => "eq", K_NE => "ne", K_LT => "lt", K_LE => "le", K_GT => "gt", K_GE => "ge", K_LAND => "land", K_LOR => "lor",
+        K_NEG => "neg", K_NOT => "not", K_LNOT => "lnot", K_ABS => "abs", K_CAST => "cast", K_SELECT => "select",
+        K_BITCAST => "bitcast", K_POPC => "popcount", K_CLZ => "clz", K_CTZ => "ctz",
+        K_SINH => "sinh", K_COSH => "cosh", K_SIGN => "sign", K_FRACT => "fract", K_ISNAN => "isnan", K_ISINF => "isinf",
+        K_SQRT => "sqrt", K_RSQRT => "rsqrt", K_SIN => "sin", K_COS => "cos", K_TAN => "tan", K_EXP => "exp", K_LOG => "log",
+        K_EXP2 => "exp2", K_LOG2 => "log2", K_FLOOR => "floor", K_CEIL => "ceil", K_TRUNC => "trunc", K_TANH => "tanh",
+        K_ROUND => "round", K_ASIN => "asin", K_ACOS => "acos", K_ATAN => "atan", K_POW => "pow", K_ATAN2 => "atan2", K_FMA => "fma",
+        K_LOAD => "load", K_STORE => "store", K_SLOAD => "sload", K_SSTORE => "sstore",
+        K_ATOM_ADD => "atomic_add", K_ATOM_MIN => "atomic_min", K_ATOM_MAX => "atomic_max", K_ATOM_AND => "atomic_and",
+        K_ATOM_OR => "atomic_or", K_ATOM_XOR => "atomic_xor", K_ATOM_XCHG => "atomic_xchg", K_ATOM_CAS => "atomic_cas",
+        K_IF => "if", K_ELSE => "else", K_ENDIF => "endif", K_LOOP => "loop", K_ENDLOOP => "endloop",
+        K_BREAKIF => "break_if", K_RETIF => "return_if", K_BARRIER => "barrier",
+        _ => "?"
+    };
+}
+fn kb_ty_name(t: int) -> *u8 {
+    return match (t) { KT_BOOL => "bool", KT_I32 => "i32", KT_U32 => "u32", KT_F32 => "f32", _ => "void" };
+}
+
+/// does instruction `i` read operand slot s (0 = a, 1 = b, 2 = c, 3 = d)?  Used by the scope check.
+fn kb_uses(op: int, slot: int) -> bool {
+    if (op == K_CONST || op == K_BUF || op == K_SHARED || op == K_PARAM || op == K_BUILTIN) { return false; }
+    if (op == K_ELSE || op == K_ENDIF || op == K_LOOP || op == K_ENDLOOP || op == K_BARRIER) { return false; }
+    if (op == K_VAR || op == K_GET || op == K_NEG || op == K_NOT || op == K_LNOT || op == K_ABS || op == K_CAST || op == K_IF || op == K_BREAKIF || op == K_RETIF
+        || (op >= K_SQRT && op <= K_ATAN) || (op >= K_BITCAST && op <= K_CTZ) || (op >= K_SINH && op <= K_ISINF)) { return slot == 0; }
+    if (op == K_SET || (op >= K_ADD && op <= K_LOR) || op == K_POW || op == K_ATAN2 || op == K_LOAD || op == K_SLOAD) { return slot <= 1; }
+    if (op == K_SELECT || op == K_FMA || op == K_STORE || op == K_SSTORE || (op >= K_ATOM_ADD && op <= K_ATOM_XCHG)) { return slot <= 2; }
+    if (op == K_ATOM_CAS) { return true; }
+    return false;
+}
+
+fn kb_finish(p: *KgProg) -> int {
+    if (p->finished != 0) { return p->err == null ? 0 : -1; }
+    if (p->err != null) { return -1; }
+    if (p->depth != 0) { kb_fail(p, "kgir: unbalanced if/loop nesting"); return -1; }
+    let n = p->n;
+    let stk = alloc((n + 1) * 8) as *int;        // open constructs
+    let kind = alloc((n + 1) * 8) as *int;       // 1 = if, 2 = loop
+    let start = alloc((n + 1) * 8) as *int;      // first instruction of the construct's scope
+    let dead = alloc((n + 1) * 8) as *int;
+    var sp = 0;
+    var loops = 0;
+    for (i in 0..n) {
+        let q = &p->ins[i];
+        let op = q->op;
+        // operands must be alive (defined in this scope or an enclosing one)
+        for (s in 0..4) {
+            if (!kb_uses(op, s)) { continue; }
+            let v = s == 0 ? q->a : (s == 1 ? q->b : (s == 2 ? q->c : q->d));
+            if (v < 0 || v >= i) { kb_fail(p, "kgir: an operand refers to a value that does not exist yet"); return -1; }
+            if (dead[v] != 0) { kb_fail(p, "kgir: a value is used outside the if/loop it was made in (copy it into a variable)"); return -1; }
+        }
+        if (op == K_IF) { stk[sp] = i; kind[sp] = 1; start[sp] = i + 1; sp++; q->c = -1; }
+        else if (op == K_ELSE) {
+            if (sp == 0 || kind[sp - 1] != 1) { kb_fail(p, "kgir: else without if"); return -1; }
+            let f = stk[sp - 1];
+            if (p->ins[f].c != -1) { kb_fail(p, "kgir: a second else"); return -1; }
+            p->ins[f].c = i;
+            for (k in start[sp - 1]..i) { dead[k] = 1; }
+            start[sp - 1] = i + 1;
+            q->d = f;
+        }
+        else if (op == K_ENDIF) {
+            if (sp == 0 || kind[sp - 1] != 1) { kb_fail(p, "kgir: endif without if"); return -1; }
+            let f = stk[sp - 1];
+            if (p->ins[f].c == -1) { p->ins[f].c = i; } else { p->ins[p->ins[f].c].d = i; }
+            p->ins[f].d = i;
+            for (k in start[sp - 1]..i) { dead[k] = 1; }
+            sp--;
+        }
+        else if (op == K_LOOP) { stk[sp] = i; kind[sp] = 2; start[sp] = i + 1; sp++; loops++; }
+        else if (op == K_ENDLOOP) {
+            if (sp == 0 || kind[sp - 1] != 2) { kb_fail(p, "kgir: endloop without loop"); return -1; }
+            let f = stk[sp - 1];
+            p->ins[f].d = i; q->d = f;
+            for (k in start[sp - 1]..i) { dead[k] = 1; }
+            sp--; loops--;
+        }
+        else if (op == K_BREAKIF) { if (loops == 0) { kb_fail(p, "kgir: break_if outside a loop"); return -1; } }
+    }
+    if (sp != 0) { kb_fail(p, "kgir: unterminated if/loop"); return -1; }
+    // each break_if points at the end of its innermost loop
+    sp = 0;
+    for (i in 0..n) {
+        let op = p->ins[i].op;
+        if (op == K_LOOP) { stk[sp] = i; sp++; }
+        else if (op == K_ENDLOOP) { sp--; }
+        else if (op == K_BREAKIF) { p->ins[i].d = p->ins[stk[sp - 1]].d; }
+    }
+    // FNV-1a over the program, so compiled kernels can be cached
+    var h = 0xCBF29CE484222325;
+    for (i in 0..n) {
+        let q = &p->ins[i];
+        h = (h ^ q->op) * 0x100000001B3; h = (h ^ q->ty) * 0x100000001B3; h = (h ^ q->a) * 0x100000001B3;
+        h = (h ^ q->b) * 0x100000001B3; h = (h ^ q->c) * 0x100000001B3; h = (h ^ q->d) * 0x100000001B3; h = (h ^ q->imm) * 0x100000001B3;
+    }
+    h = (h ^ p->lx) * 0x100000001B3; h = (h ^ p->ly) * 0x100000001B3; h = (h ^ p->lz) * 0x100000001B3;
+    for (i in 0..p->nbuf) { h = (h ^ (p->buf_ty[i] * 4 + p->buf_ro[i])) * 0x100000001B3; }
+    for (i in 0..p->nsh) { h = (h ^ (p->sh_len[i] * 8 + p->sh_ty[i])) * 0x100000001B3; }
+    p->hash = h;
+    free(stk as *u8); free(kind as *u8); free(start as *u8); free(dead as *u8);
+    p->finished = 1;
+    return 0;
+}
+
+/// a readable listing, for debugging
+fn kb_dump(p: *KgProg) -> *u8 {
+    let s = kg_sb_new();
+    kg_sb_s(s, "kernel "); kg_sb_s(s, p->name); kg_sb_s(s, " local("); kg_sb_i(s, p->lx); kg_sb_c(s, ','); kg_sb_i(s, p->ly); kg_sb_c(s, ','); kg_sb_i(s, p->lz); kg_sb_s(s, ")\n");
+    var ind = 1;
+    for (i in 0..p->n) {
+        let q = &p->ins[i];
+        if (q->op == K_ELSE || q->op == K_ENDIF || q->op == K_ENDLOOP) { ind--; }
+        for (k in 0..ind) { kg_sb_s(s, "  "); }
+        kg_sb_c(s, '%'); kg_sb_i(s, i); kg_sb_s(s, " = "); kg_sb_s(s, kb_op_name(q->op)); kg_sb_c(s, ':'); kg_sb_s(s, kb_ty_name(q->ty));
+        if (kb_uses(q->op, 0)) { kg_sb_s(s, " %"); kg_sb_i(s, q->a); }
+        if (kb_uses(q->op, 1)) { kg_sb_s(s, " %"); kg_sb_i(s, q->b); }
+        if (kb_uses(q->op, 2)) { kg_sb_s(s, " %"); kg_sb_i(s, q->c); }
+        if (q->op == K_ATOM_CAS) { kg_sb_s(s, " %"); kg_sb_i(s, q->d); }
+        if (q->op == K_CONST || q->op == K_BUF || q->op == K_SHARED || q->op == K_PARAM || q->op == K_BUILTIN) { kg_sb_s(s, " #"); kg_sb_i(s, q->imm); }
+        kg_sb_c(s, '\n');
+        if (q->op == K_IF || q->op == K_ELSE || q->op == K_LOOP) { ind++; }
+    }
+    return kg_sb_str(s);
+}

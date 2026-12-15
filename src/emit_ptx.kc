@@ -1,0 +1,284 @@
+// emit_ptx.kc -- KGIR to PTX, the virtual assembly of NVIDIA GPUs.  The CUDA driver compiles PTX for whatever GPU is installed, so a kernel
+// needs only the driver (nvcuda.dll / libcuda.so), not the CUDA toolkit.
+// Target: PTX ISA 6.0, sm_50 (sm_30 for Kepler), 64-bit addresses.  Registers: %uN %sN %fN %pN hold instruction N's result (u32, s32, f32,
+// predicate); %bpN buffer base pointers, %saN shared array addresses; %w, %x, %q, %rd are scratch.
+// Math: sqrt, division, fma and the rounding functions are IEEE; sin, cos, exp, log, rsqrt use the hardware approximations (a few ulp, as
+// CUDA's fast-math); tanh, sinh, cosh, atan, asin, acos, atan2 and pow are composed from them (about 1e-6 relative).
+// Author: Divyanshu Sinha (MIT License)
+import "ir.kc";
+
+fn px_t(t: int) -> *u8 { return t == KT_U32 ? "u32" : (t == KT_I32 ? "s32" : (t == KT_F32 ? "f32" : "pred")); }
+fn px_c(t: int) -> *u8 { return t == KT_U32 ? "u" : (t == KT_I32 ? "s" : (t == KT_F32 ? "f" : "p")); }
+/// the register that holds instruction `id`
+fn px_r(p: *KgProg, id: int) -> *u8 {
+    let q = &p->ins[id];
+    if (q->op == K_BUF) { return f"%bp{q->imm}"; }
+    if (q->op == K_SHARED) { return f"%sa{q->imm}"; }
+    return f"%{px_c(q->ty)}{id}";
+}
+/// an f32 immediate in PTX hex form
+fn px_h(x: float) -> *u8 {
+    let d = "0123456789ABCDEF";
+    let b = kg_f32bits(x);
+    let s = kg_sb_new(); kg_sb_s(s, "0f");
+    var i = 28; while (i >= 0) { kg_sb_c(s, d[(b >> i) & 15]); i = i - 4; }
+    return kg_sb_str(s);
+}
+fn px_hb(b: int) -> *u8 {
+    let d = "0123456789ABCDEF";
+    let s = kg_sb_new(); kg_sb_s(s, "0f");
+    var i = 28; while (i >= 0) { kg_sb_c(s, d[(b >> i) & 15]); i = i - 4; }
+    return kg_sb_str(s);
+}
+fn px_l(s: *KgSb, line: *u8) { kg_sb_s(s, "    "); kg_sb_s(s, line); kg_sb_c(s, '\n'); }
+fn px_bits(s: *KgSb, dst: *u8, a: *u8, op: *u8, imm: *u8, tmp: *u8) {            // dst(f32) = f32 `a` with a bitwise op applied to its bits
+    px_l(s, f"mov.b32 {tmp}, {a};");
+    px_l(s, f"{op}.b32 {tmp}, {tmp}, {imm};");
+    px_l(s, f"mov.b32 {dst}, {tmp};");
+}
+/// sin / cos of x: reduce to [-pi, pi] with a two-part 2*pi, then the hardware instruction
+fn px_sincos(s: *KgSb, d: *u8, a: *u8, cosine: bool) {
+    px_l(s, f"mul.rn.f32 %x0, {a}, {px_h(0.15915494309189535)};");
+    px_l(s, "cvt.rni.f32.f32 %x0, %x0;");
+    px_l(s, f"fma.rn.f32 %x1, %x0, {px_h(-6.2831854820251465)}, {a};");
+    px_l(s, f"fma.rn.f32 %x1, %x0, {px_h(1.7484556e-7)}, %x1;");
+    px_l(s, f"{cosine ? "cos" : "sin"}.approx.f32 {d}, %x1;");
+}
+/// atan of t in [0, 1] into d (scratch %x6..%x9, %q4)
+fn px_atan01(s: *KgSb, d: *u8, t: *u8) {
+    px_l(s, f"setp.gt.f32 %q4, {t}, {px_h(0.4142135679721832)};");
+    px_l(s, f"sub.rn.f32 %x6, {t}, {px_h(1.0)};");
+    px_l(s, f"add.rn.f32 %x7, {t}, {px_h(1.0)};");
+    px_l(s, "div.rn.f32 %x6, %x6, %x7;");
+    px_l(s, f"selp.f32 %x6, %x6, {t}, %q4;");                                   // u
+    px_l(s, f"selp.f32 %x9, {px_h(0.7853981633974483)}, {px_h(0.0)}, %q4;");    // base
+    px_l(s, "mul.rn.f32 %x7, %x6, %x6;");                                       // z
+    px_l(s, f"fma.rn.f32 %x8, {px_h(0.0805374449538)}, %x7, {px_h(-0.138776856032)};");
+    px_l(s, f"fma.rn.f32 %x8, %x8, %x7, {px_h(0.199777106478)};");
+    px_l(s, f"fma.rn.f32 %x8, %x8, %x7, {px_h(-0.333329491539)};");
+    px_l(s, "mul.rn.f32 %x8, %x8, %x7;");
+    px_l(s, "fma.rn.f32 %x8, %x8, %x6, %x6;");
+    px_l(s, f"add.rn.f32 {d}, %x8, %x9;");
+}
+/// atan2(y, x) into d (scratch %x0..%x9, %w0..%w2, %q0..%q4)
+fn px_atan2(s: *KgSb, d: *u8, y: *u8, x: *u8) {
+    px_l(s, f"abs.f32 %x0, {x};"); px_l(s, f"abs.f32 %x1, {y};");
+    px_l(s, "max.f32 %x2, %x0, %x1;"); px_l(s, "min.f32 %x3, %x0, %x1;");
+    px_l(s, "div.rn.f32 %x4, %x3, %x2;");
+    px_l(s, f"setp.eq.f32 %q0, %x2, {px_h(0.0)};");
+    px_l(s, f"selp.f32 %x4, {px_h(0.0)}, %x4, %q0;");
+    px_atan01(s, "%x5", "%x4");
+    px_l(s, "setp.gt.f32 %q1, %x1, %x0;");
+    px_l(s, f"sub.rn.f32 %x4, {px_h(1.5707963267948966)}, %x5;");
+    px_l(s, "selp.f32 %x5, %x4, %x5, %q1;");
+    px_l(s, f"mov.b32 %w0, {x};"); px_l(s, "and.b32 %w1, %w0, 0x80000000;"); px_l(s, "setp.ne.u32 %q2, %w1, 0;");
+    px_l(s, f"sub.rn.f32 %x4, {px_h(3.141592653589793)}, %x5;");
+    px_l(s, "selp.f32 %x5, %x4, %x5, %q2;");
+    px_bits(s, "%x5", "%x5", "or", "0", "%w2");                                  // (no-op placeholder keeps %w2 defined)
+    px_l(s, f"mov.b32 %w0, {y};"); px_l(s, "and.b32 %w0, %w0, 0x80000000;");
+    px_l(s, "mov.b32 %w1, %x5;"); px_l(s, "or.b32 %w1, %w1, %w0;"); px_l(s, f"mov.b32 {d}, %w1;");
+}
+/// e^|x| style helper: %x2 = 2^(min(|a|, 89.5) * log2 e)
+fn px_expabs(s: *KgSb, a: *u8) {
+    px_l(s, f"abs.f32 %x0, {a};"); px_l(s, f"min.f32 %x1, %x0, {px_h(89.5)};");
+    px_l(s, f"mul.rn.f32 %x1, %x1, {px_h(1.4426950408889634)};"); px_l(s, "ex2.approx.f32 %x2, %x1;");
+}
+fn px_cmp_name(op: int) -> *u8 { return op == K_EQ ? "eq" : (op == K_NE ? "ne" : (op == K_LT ? "lt" : (op == K_LE ? "le" : (op == K_GT ? "gt" : "ge")))); }
+fn px_atom_name(op: int) -> *u8 {
+    return match (op) { K_ATOM_ADD => "add", K_ATOM_MIN => "min", K_ATOM_MAX => "max", K_ATOM_AND => "and", K_ATOM_OR => "or", K_ATOM_XOR => "xor", K_ATOM_XCHG => "exch", _ => "cas" };
+}
+/// an index register as a 64-bit byte offset into %rd0 (elements of 4 bytes)
+fn px_off(s: *KgSb, p: *KgProg, idx: int) {
+    px_l(s, f"mul.wide.{p->ins[idx].ty == KT_I32 ? "s32" : "u32"} %rd0, {px_r(p, idx)}, 4;");
+}
+fn px_ptr(s: *KgSb, p: *KgProg, buf: int, idx: int) { px_off(s, p, idx); px_l(s, f"add.u64 %rd1, {px_r(p, buf)}, %rd0;"); }
+
+/// PTX source of the kernel; `sm` is the target architecture number (50, or 30 for Kepler); the entry point is `p->name`
+fn kg_emit_ptx(p: *KgProg, sm: int) -> *u8 {
+    let s = kg_sb_new();
+    kg_sb_s(s, f"// kgpu {p->name}\n.version 6.0\n.target sm_{sm}\n.address_size 64\n\n");
+    for (i in 0..p->nsh) { kg_sb_s(s, f".shared .align 4 .b8 sh{i}[{p->sh_len[i] * 4}];\n"); }
+    kg_sb_s(s, f".visible .entry {p->name}(");
+    var first = true;
+    for (i in 0..p->nbuf) { if (!first) { kg_sb_s(s, ", "); } first = false; kg_sb_s(s, f".param .u64 b{i}"); }
+    for (i in 0..p->nsc) { if (!first) { kg_sb_s(s, ", "); } first = false; kg_sb_s(s, f".param .{p->sc_ty[i] == KT_BOOL ? "u32" : px_t(p->sc_ty[i])} s{i}"); }
+    kg_sb_s(s, f")\n.maxntid {p->lx}, {p->ly}, {p->lz}\n{{\n");
+    let n = p->n + 1;
+    px_l(s, f".reg .u32 %u<{n}>;"); px_l(s, f".reg .s32 %s<{n}>;"); px_l(s, f".reg .f32 %f<{n}>;"); px_l(s, f".reg .pred %p<{n}>;");
+    px_l(s, ".reg .u64 %rd<4>;"); px_l(s, ".reg .u32 %w<4>;"); px_l(s, ".reg .f32 %x<12>;"); px_l(s, ".reg .pred %q<6>;");
+    if (p->nbuf > 0) { px_l(s, f".reg .u64 %bp<{p->nbuf}>;"); }
+    if (p->nsh > 0) { px_l(s, f".reg .u32 %sa<{p->nsh}>;"); }
+    for (i in 0..p->nbuf) { px_l(s, f"ld.param.u64 %bp{i}, [b{i}];"); px_l(s, f"cvta.to.global.u64 %bp{i}, %bp{i};"); }
+    for (i in 0..p->nsh) { px_l(s, f"mov.u32 %sa{i}, sh{i};"); }
+    var stack: int[64]; var kind: int[64]; var sp = 0; var nl = 0;                 // structured control flow: label numbers (kind 1 if, 2 if-else, 3 loop)
+    for (i in 0..p->n) {
+        let q = &p->ins[i];
+        let op = q->op;
+        if (op == K_BUF || op == K_SHARED) { continue; }
+        let T = px_t(q->ty); let D = px_r(p, i);
+        let A = q->a >= 0 && q->a < p->n ? px_r(p, q->a) : "%u0"; let B = q->b >= 0 && q->b < p->n ? px_r(p, q->b) : "%u0"; let C = q->c >= 0 && q->c < p->n ? px_r(p, q->c) : "%u0";
+        let ta = q->a >= 0 && q->a < p->n ? p->ins[q->a].ty : 0;
+        if (op == K_IF) { stack[sp] = nl; kind[sp] = 1; sp++; px_l(s, f"@!{A} bra $E{nl};"); nl++; continue; }
+        if (op == K_ELSE) { let l = stack[sp - 1]; kind[sp - 1] = 2; px_l(s, f"bra $F{l};"); kg_sb_s(s, f"$E{l}:\n"); continue; }
+        if (op == K_ENDIF) { sp--; let l = stack[sp]; if (kind[sp] == 2) { kg_sb_s(s, f"$F{l}:\n"); } else { kg_sb_s(s, f"$E{l}:\n"); } continue; }
+        if (op == K_LOOP) { stack[sp] = nl; kind[sp] = 3; sp++; kg_sb_s(s, f"$L{nl}:\n"); nl++; continue; }
+        if (op == K_ENDLOOP) { sp--; let l = stack[sp]; px_l(s, f"bra $L{l};"); kg_sb_s(s, f"$X{l}:\n"); continue; }
+        if (op == K_BREAKIF) { var k = sp - 1; while (k >= 0 && kind[k] != 3) { k--; } px_l(s, f"@{A} bra $X{stack[k]};"); continue; }
+        if (op == K_RETIF) { px_l(s, f"@{A} bra $RET;"); continue; }
+        if (op == K_BARRIER) { px_l(s, "bar.sync 0;"); continue; }
+        if (op == K_STORE) { px_ptr(s, p, q->a, q->b); px_l(s, f"st.global.{px_t(p->ins[q->a].ty)} [%rd1], {C};"); continue; }
+        if (op == K_SSTORE) { px_l(s, f"shl.b32 %w0, {B}, 2;"); px_l(s, f"add.u32 %w0, {A}, %w0;"); px_l(s, f"st.shared.{px_t(p->ins[q->a].ty)} [%w0], {C};"); continue; }
+        if (op == K_SET) { px_l(s, f"mov.{px_t(p->ins[q->a].ty)} {A}, {B};"); continue; }
+        if (op == K_VAR) { px_l(s, f"mov.{T} {D}, {A};"); continue; }
+        if (op == K_GET) { px_l(s, f"mov.{T} {D}, {A};"); continue; }
+        if (op == K_CONST) {
+            if (q->ty == KT_F32) { px_l(s, f"mov.f32 {D}, {px_hb(q->imm)};"); }
+            else if (q->ty == KT_U32) { px_l(s, f"mov.u32 {D}, {q->imm & 0xFFFFFFFF};"); }
+            else if (q->ty == KT_I32) { px_l(s, f"mov.s32 {D}, {q->imm};"); }
+            else { px_l(s, f"mov.u32 %w0, {q->imm != 0 ? 1 : 0};"); px_l(s, f"setp.ne.u32 {D}, %w0, 0;"); }
+        }
+        else if (op == K_PARAM) {
+            if (q->ty == KT_BOOL) { px_l(s, f"ld.param.u32 %w0, [s{q->imm}];"); px_l(s, f"setp.ne.u32 {D}, %w0, 0;"); }
+            else { px_l(s, f"ld.param.{T} {D}, [s{q->imm}];"); }
+        }
+        else if (op == K_BUILTIN) {
+            let k = q->imm; let dim = k % 3; let dn = dim == 0 ? "x" : (dim == 1 ? "y" : "z");
+            if (k < KB_LID) { px_l(s, f"mov.u32 %w0, %ctaid.{dn};"); px_l(s, f"mov.u32 %w1, %ntid.{dn};"); px_l(s, f"mov.u32 %w2, %tid.{dn};"); px_l(s, f"mad.lo.u32 {D}, %w0, %w1, %w2;"); }
+            else if (k < KB_GROUP) { px_l(s, f"mov.u32 {D}, %tid.{dn};"); }
+            else if (k < KB_NGROUPS) { px_l(s, f"mov.u32 {D}, %ctaid.{dn};"); }
+            else { px_l(s, f"mov.u32 {D}, %nctaid.{dn};"); }
+        }
+        else if (op >= K_ADD && op <= K_SHR) {
+            if (q->ty == KT_F32) {
+                if (op == K_ADD) { px_l(s, f"add.rn.f32 {D}, {A}, {B};"); } else if (op == K_SUB) { px_l(s, f"sub.rn.f32 {D}, {A}, {B};"); }
+                else if (op == K_MUL) { px_l(s, f"mul.rn.f32 {D}, {A}, {B};"); } else if (op == K_DIV) { px_l(s, f"div.rn.f32 {D}, {A}, {B};"); }
+                else if (op == K_MIN) { px_l(s, f"min.f32 {D}, {A}, {B};"); } else if (op == K_MAX) { px_l(s, f"max.f32 {D}, {A}, {B};"); }
+                else if (op == K_REM) {                                              // fmod: x - trunc(x / y) * y
+                    px_l(s, f"div.rn.f32 %x0, {A}, {B};"); px_l(s, "cvt.rzi.f32.f32 %x0, %x0;"); px_l(s, "neg.f32 %x0, %x0;"); px_l(s, f"fma.rn.f32 {D}, %x0, {B}, {A};");
+                }
+                else { px_l(s, f"mov.f32 {D}, {px_h(0.0)};"); }
+            } else {
+                if (op == K_ADD) { px_l(s, f"add.{T} {D}, {A}, {B};"); } else if (op == K_SUB) { px_l(s, f"sub.{T} {D}, {A}, {B};"); }
+                else if (op == K_MUL) { px_l(s, f"mul.lo.{T} {D}, {A}, {B};"); } else if (op == K_DIV) { px_l(s, f"div.{T} {D}, {A}, {B};"); }
+                else if (op == K_REM) { px_l(s, f"rem.{T} {D}, {A}, {B};"); }
+                else if (op == K_MIN) { px_l(s, f"min.{T} {D}, {A}, {B};"); } else if (op == K_MAX) { px_l(s, f"max.{T} {D}, {A}, {B};"); }
+                else if (op == K_AND) { px_l(s, f"and.b32 {D}, {A}, {B};"); } else if (op == K_OR) { px_l(s, f"or.b32 {D}, {A}, {B};"); }
+                else if (op == K_XOR) { px_l(s, f"xor.b32 {D}, {A}, {B};"); }
+                else if (op == K_SHL) { px_l(s, f"and.b32 %w0, {B}, 31;"); px_l(s, f"shl.b32 {D}, {A}, %w0;"); }
+                else { px_l(s, f"and.b32 %w0, {B}, 31;"); px_l(s, f"shr.{T} {D}, {A}, %w0;"); }
+            }
+        }
+        else if (op >= K_EQ && op <= K_GE) {
+            if (ta == KT_BOOL) {
+                px_l(s, f"selp.u32 %w0, 1, 0, {A};"); px_l(s, f"selp.u32 %w1, 1, 0, {B};"); px_l(s, f"setp.{px_cmp_name(op)}.u32 {D}, %w0, %w1;");
+            } else if (ta == KT_F32 && op == K_NE) { px_l(s, f"setp.neu.f32 {D}, {A}, {B};"); }
+            else { px_l(s, f"setp.{px_cmp_name(op)}.{px_t(ta)} {D}, {A}, {B};"); }
+        }
+        else if (op == K_LAND) { px_l(s, f"and.pred {D}, {A}, {B};"); }
+        else if (op == K_LOR) { px_l(s, f"or.pred {D}, {A}, {B};"); }
+        else if (op == K_NEG) { if (q->ty == KT_U32) { px_l(s, f"sub.u32 {D}, 0, {A};"); } else { px_l(s, f"neg.{T} {D}, {A};"); } }
+        else if (op == K_NOT) { px_l(s, f"not.b32 {D}, {A};"); }
+        else if (op == K_LNOT) { px_l(s, f"not.pred {D}, {A};"); }
+        else if (op == K_ABS) { if (q->ty == KT_U32) { px_l(s, f"mov.u32 {D}, {A};"); } else { px_l(s, f"abs.{T} {D}, {A};"); } }
+        else if (op == K_CAST) {
+            if (q->ty == ta) { px_l(s, f"mov.{T} {D}, {A};"); }
+            else if (q->ty == KT_BOOL) { if (ta == KT_F32) { px_l(s, f"setp.neu.f32 {D}, {A}, {px_h(0.0)};"); } else { px_l(s, f"setp.ne.{px_t(ta)} {D}, {A}, 0;"); } }
+            else if (ta == KT_BOOL) { if (q->ty == KT_F32) { px_l(s, f"selp.f32 {D}, {px_h(1.0)}, {px_h(0.0)}, {A};"); } else { px_l(s, f"selp.{T} {D}, 1, 0, {A};"); } }
+            else if (q->ty == KT_F32) { px_l(s, f"cvt.rn.f32.{px_t(ta)} {D}, {A};"); }
+            else if (ta == KT_F32) { px_l(s, f"cvt.rzi.{T}.f32 {D}, {A};"); }
+            else { px_l(s, f"cvt.{T}.{px_t(ta)} {D}, {A};"); }
+        }
+        else if (op == K_SELECT) {
+            if (q->ty == KT_BOOL) { px_l(s, f"not.pred %q0, {A};"); px_l(s, f"and.pred %q1, {A}, {B};"); px_l(s, f"and.pred %q2, %q0, {C};"); px_l(s, f"or.pred {D}, %q1, %q2;"); }
+            else { px_l(s, f"selp.{T} {D}, {B}, {C}, {A};"); }
+        }
+        else if (op == K_BITCAST) { px_l(s, f"mov.b32 {D}, {A};"); }
+        else if (op == K_POPC) { if (q->ty == KT_U32) { px_l(s, f"popc.b32 {D}, {A};"); } else { px_l(s, f"popc.b32 %w0, {A};"); px_l(s, f"cvt.s32.u32 {D}, %w0;"); } }
+        else if (op == K_CLZ) { if (q->ty == KT_U32) { px_l(s, f"clz.b32 {D}, {A};"); } else { px_l(s, f"clz.b32 %w0, {A};"); px_l(s, f"cvt.s32.u32 {D}, %w0;"); } }
+        else if (op == K_CTZ) {
+            px_l(s, f"brev.b32 %w0, {A};");
+            if (q->ty == KT_U32) { px_l(s, f"clz.b32 {D}, %w0;"); } else { px_l(s, "clz.b32 %w1, %w0;"); px_l(s, f"cvt.s32.u32 {D}, %w1;"); }
+        }
+        else if (op == K_SQRT) { px_l(s, f"sqrt.rn.f32 {D}, {A};"); }
+        else if (op == K_RSQRT) { px_l(s, f"rsqrt.approx.f32 {D}, {A};"); }
+        else if (op == K_SIN) { px_sincos(s, D, A, false); }
+        else if (op == K_COS) { px_sincos(s, D, A, true); }
+        else if (op == K_TAN) { px_sincos(s, "%x10", A, false); px_sincos(s, "%x11", A, true); px_l(s, f"div.rn.f32 {D}, %x10, %x11;"); }
+        else if (op == K_EXP) { px_l(s, f"mul.rn.f32 %x0, {A}, {px_h(1.4426950408889634)};"); px_l(s, f"ex2.approx.f32 {D}, %x0;"); }
+        else if (op == K_EXP2) { px_l(s, f"ex2.approx.f32 {D}, {A};"); }
+        else if (op == K_LOG) { px_l(s, f"lg2.approx.f32 %x0, {A};"); px_l(s, f"mul.rn.f32 {D}, %x0, {px_h(0.6931471805599453)};"); }
+        else if (op == K_LOG2) { px_l(s, f"lg2.approx.f32 {D}, {A};"); }
+        else if (op == K_FLOOR) { px_l(s, f"cvt.rmi.f32.f32 {D}, {A};"); }
+        else if (op == K_CEIL) { px_l(s, f"cvt.rpi.f32.f32 {D}, {A};"); }
+        else if (op == K_TRUNC) { px_l(s, f"cvt.rzi.f32.f32 {D}, {A};"); }
+        else if (op == K_ROUND) {                                                    // half away from zero
+            px_l(s, f"cvt.rzi.f32.f32 %x0, {A};"); px_l(s, f"sub.rn.f32 %x1, {A}, %x0;"); px_l(s, "abs.f32 %x1, %x1;");
+            px_l(s, f"setp.ge.f32 %q0, %x1, {px_h(0.5)};");
+            px_l(s, f"mov.b32 %w0, {A};"); px_l(s, "and.b32 %w0, %w0, 0x80000000;"); px_l(s, "or.b32 %w0, %w0, 0x3F800000;"); px_l(s, "mov.b32 %x2, %w0;");
+            px_l(s, "add.rn.f32 %x3, %x0, %x2;"); px_l(s, f"selp.f32 {D}, %x3, %x0, %q0;");
+        }
+        else if (op == K_TANH) {
+            px_l(s, f"abs.f32 %x0, {A};"); px_l(s, f"min.f32 %x1, %x0, {px_h(9.0)};");
+            px_l(s, f"mul.rn.f32 %x2, %x1, {px_h(2.8853900817779268)};"); px_l(s, "ex2.approx.f32 %x2, %x2;");
+            px_l(s, f"add.rn.f32 %x3, %x2, {px_h(1.0)};"); px_l(s, "rcp.rn.f32 %x3, %x3;");
+            px_l(s, f"fma.rn.f32 %x3, %x3, {px_h(-2.0)}, {px_h(1.0)};");                   // tanh |x|
+            px_l(s, f"mov.b32 %w0, {A};"); px_l(s, "and.b32 %w0, %w0, 0x80000000;"); px_l(s, "mov.b32 %w1, %x3;"); px_l(s, "or.b32 %w1, %w1, %w0;"); px_l(s, "mov.b32 %x3, %w1;");
+            px_l(s, f"mul.rn.f32 %x4, {A}, {A};"); px_l(s, f"mul.rn.f32 %x4, %x4, {px_h(-0.3333333333333333)};"); px_l(s, f"fma.rn.f32 %x4, %x4, {A}, {A};");     // x - x^3/3
+            px_l(s, f"setp.lt.f32 %q0, %x0, {px_h(0.0078125)};"); px_l(s, "selp.f32 %x5, %x4, %x3, %q0;");
+            px_l(s, f"setp.nan.f32 %q1, {A}, {A};"); px_l(s, f"selp.f32 {D}, {A}, %x5, %q1;");
+        }
+        else if (op == K_SINH || op == K_COSH) {
+            px_expabs(s, A);                                                         // %x2 = e^|x|
+            px_l(s, "rcp.rn.f32 %x3, %x2;");
+            if (op == K_COSH) { px_l(s, "add.rn.f32 %x4, %x2, %x3;"); px_l(s, f"mul.rn.f32 {D}, %x4, {px_h(0.5)};"); }
+            else {
+                px_l(s, "sub.rn.f32 %x4, %x2, %x3;"); px_l(s, f"mul.rn.f32 %x4, %x4, {px_h(0.5)};");
+                px_l(s, f"mov.b32 %w0, {A};"); px_l(s, "and.b32 %w0, %w0, 0x80000000;"); px_l(s, "mov.b32 %w1, %x4;"); px_l(s, "or.b32 %w1, %w1, %w0;"); px_l(s, "mov.b32 %x4, %w1;");
+                px_l(s, f"mul.rn.f32 %x5, {A}, {A};"); px_l(s, f"fma.rn.f32 %x6, %x5, {px_h(0.008333333333)}, {px_h(0.16666666667)};");
+                px_l(s, f"fma.rn.f32 %x6, %x6, %x5, {px_h(1.0)};"); px_l(s, f"mul.rn.f32 %x6, %x6, {A};");                                 // x (1 + x^2/6 + x^4/120)
+                px_l(s, f"setp.lt.f32 %q0, %x0, {px_h(0.25)};"); px_l(s, f"selp.f32 {D}, %x6, %x4, %q0;");
+            }
+        }
+        else if (op == K_ATAN) {                                                     // atan(x) = atan2(x, 1)
+            px_l(s, f"mov.f32 %x10, {px_h(1.0)};"); px_atan2(s, D, A, "%x10");
+        }
+        else if (op == K_ATAN2) { px_atan2(s, D, A, B); }
+        else if (op == K_ASIN || op == K_ACOS) {                                     // atan2(x, sqrt((1-x)(1+x))) and atan2(sqrt(...), x)
+            px_l(s, f"sub.rn.f32 %x10, {px_h(1.0)}, {A};"); px_l(s, f"add.rn.f32 %x11, {px_h(1.0)}, {A};"); px_l(s, "mul.rn.f32 %x10, %x10, %x11;");
+            px_l(s, "max.f32 %x10, %x10, 0f00000000;"); px_l(s, "sqrt.rn.f32 %x10, %x10;");
+            if (op == K_ASIN) { px_atan2(s, D, A, "%x10"); } else { px_atan2(s, D, "%x10", A); }
+        }
+        else if (op == K_POW) {
+            px_l(s, f"abs.f32 %x0, {A};"); px_l(s, "lg2.approx.f32 %x1, %x0;"); px_l(s, f"mul.rn.f32 %x1, %x1, {B};"); px_l(s, "ex2.approx.f32 %x2, %x1;");
+            px_l(s, f"cvt.rzi.f32.f32 %x3, {B};"); px_l(s, f"setp.eq.f32 %q0, %x3, {B};");                         // b is an integer
+            px_l(s, f"mul.rn.f32 %x4, %x3, {px_h(0.5)};"); px_l(s, "cvt.rzi.f32.f32 %x4, %x4;"); px_l(s, f"mul.rn.f32 %x4, %x4, {px_h(2.0)};"); px_l(s, "setp.ne.f32 %q1, %x4, %x3;");   // b is odd
+            px_l(s, f"setp.lt.f32 %q2, {A}, {px_h(0.0)};");
+            px_l(s, "and.pred %q3, %q0, %q1;"); px_l(s, "and.pred %q3, %q3, %q2;");                                // negative base, odd integer exponent
+            px_l(s, "neg.f32 %x5, %x2;"); px_l(s, "selp.f32 %x6, %x5, %x2, %q3;");
+            px_l(s, "not.pred %q4, %q0;"); px_l(s, "and.pred %q4, %q4, %q2;");                                       // negative base, fractional exponent: NaN
+            px_l(s, "mov.b32 %w0, 0x7FC00000;"); px_l(s, "mov.b32 %x7, %w0;"); px_l(s, "selp.f32 %x6, %x7, %x6, %q4;");
+            px_l(s, f"setp.eq.f32 %q5, {B}, {px_h(0.0)};"); px_l(s, f"selp.f32 {D}, {px_h(1.0)}, %x6, %q5;");        // x^0 = 1
+        }
+        else if (op == K_FMA) { px_l(s, f"fma.rn.f32 {D}, {A}, {B}, {C};"); }
+        else if (op == K_SIGN) {
+            px_l(s, f"setp.gt.f32 %q0, {A}, {px_h(0.0)};"); px_l(s, f"setp.lt.f32 %q1, {A}, {px_h(0.0)};");
+            px_l(s, f"selp.f32 %x0, {px_h(1.0)}, {px_h(0.0)}, %q0;"); px_l(s, f"selp.f32 {D}, {px_h(-1.0)}, %x0, %q1;");
+        }
+        else if (op == K_FRACT) { px_l(s, f"cvt.rmi.f32.f32 %x0, {A};"); px_l(s, f"sub.rn.f32 %x0, {A}, %x0;"); px_l(s, f"min.f32 {D}, %x0, {px_hb(0x3f7fffff)};"); }
+        else if (op == K_ISNAN) { px_l(s, f"setp.nan.f32 {D}, {A}, {A};"); }
+        else if (op == K_ISINF) { px_l(s, f"abs.f32 %x0, {A};"); px_l(s, f"setp.eq.f32 {D}, %x0, {px_hb(0x7f800000)};"); }
+        else if (op == K_LOAD) { px_ptr(s, p, q->a, q->b); px_l(s, f"ld.global.{T} {D}, [%rd1];"); }
+        else if (op == K_SLOAD) { px_l(s, f"shl.b32 %w0, {B}, 2;"); px_l(s, f"add.u32 %w0, {A}, %w0;"); px_l(s, f"ld.shared.{T} {D}, [%w0];"); }
+        else if (op >= K_ATOM_ADD && op <= K_ATOM_CAS) {
+            px_ptr(s, p, q->a, q->b);
+            let nm = px_atom_name(op);
+            let ty = (op == K_ATOM_ADD) ? "u32" : ((op == K_ATOM_MIN || op == K_ATOM_MAX) ? T : "b32");
+            if (op == K_ATOM_CAS) { px_l(s, f"atom.global.cas.b32 {D}, [%rd1], {C}, {px_r(p, q->d)};"); }
+            else { px_l(s, f"atom.global.{nm}.{ty} {D}, [%rd1], {C};"); }
+        }
+        else { px_l(s, f"// unsupported op {op}"); }
+    }
+    kg_sb_s(s, "$RET:\n"); px_l(s, "ret;");
+    kg_sb_s(s, "}\n");
+    return kg_sb_str(s);
+}
