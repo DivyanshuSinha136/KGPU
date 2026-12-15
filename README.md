@@ -91,6 +91,12 @@ KGPU is a KingCobra package. You need the `kcs` compiler.
 kcs install .            # from this directory: makes `import "kgpu.kc";` work anywhere
 ```
 
+Or,
+
+```sh
+kcs install github.com/DivyanshuSinha136/KGPU@2.3.0
+```
+
 Or import it by path from a program in this tree: `import "../kgpu.kc";`.
 
 ### Hello, GPU
