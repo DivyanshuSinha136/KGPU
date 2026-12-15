@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="230" viewBox="0 0 860 230" role="img" aria-label="Measured 1024 cubed matrix multiply throughput per device">
+  <title>Measured f32 GEMM 1024x1024x1024 (kernel kg_matmul_f32 picks)</title>
+  <defs><style>.bar{transform-box:fill-box;transform-origin:left;animation:grow 1.2s ease-out both} @keyframes grow{from{transform:scaleX(0)}to{transform:scaleX(1)}} .l{font:14px "Segoe UI",Helvetica,Arial,sans-serif;fill:#e8ebff} .v{font:700 13px "Segoe UI",Helvetica,Arial,sans-serif;fill:#cdd2f5} .h{font:700 16px "Segoe UI",Helvetica,Arial,sans-serif;fill:#ffffff} .s{font:12px "Segoe UI",Helvetica,Arial,sans-serif;fill:#8f97c9}</style></defs>
+  <rect width="860" height="230" rx="16" fill="#0e1330" stroke="#ffffff" stroke-opacity=".12"/>
+  <text x="24" y="32" class="h">f32 matrix multiply, 1024 x 1024 x 1024 (kernel kg_matmul_f32 picks)</text>
+  <text x="24" y="77" class="l">HD 4000 (OpenCL, tiled)</text><rect x="250" y="58" width="418" height="26" rx="6" fill="#5eead4"><animate attributeName="width" values="0;418" keyTimes="0;1" dur="1.2s" fill="freeze" begin="0.1s"/></rect><text x="678" y="77" class="v">31.1 GFLOP/s</text>
+  <text x="24" y="131" class="l">WARP (Direct3D 12, tiled)</text><rect x="250" y="112" width="5" height="26" rx="6" fill="#818cf8"><animate attributeName="width" values="0;5" keyTimes="0;1" dur="1.2s" fill="freeze" begin="0.3s"/></rect><text x="265" y="131" class="v">0.38 GFLOP/s</text>
+  <text x="24" y="185" class="l">i3-3110M (OpenCL, basic)</text><rect x="250" y="166" width="13" height="26" rx="6" fill="#f0abfc"><animate attributeName="width" values="0;13" keyTimes="0;1" dur="1.2s" fill="freeze" begin="0.5s"/></rect><text x="273" y="185" class="v">0.95 GFLOP/s</text>
+  <text x="24" y="214" class="s">Acer TravelMate P243-M, i3-3110M, 4 GB RAM, Windows 10 - output of `kgpu bench` (kgpu 2.3.0).</text>
+</svg>

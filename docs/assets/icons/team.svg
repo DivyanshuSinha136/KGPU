@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="56" height="56" viewBox="0 0 56 56" role="img" aria-label="team">
+  <defs><linearGradient id="a" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5eead4"/><stop offset="1" stop-color="#818cf8"/></linearGradient>
+  <style>.s{fill:none;stroke:url(#a);stroke-width:2.6;stroke-linecap:round;stroke-linejoin:round} .f{fill:url(#a)}
+  .sp{animation:sp 4s linear infinite;transform-origin:28px 28px} @keyframes sp{to{transform:rotate(360deg)}}
+  .bl{animation:bl 1.6s ease-in-out infinite} @keyframes bl{0%,100%{opacity:.25}50%{opacity:1}}
+  .mv{animation:mv 2.4s ease-in-out infinite} @keyframes mv{0%,100%{transform:translateY(0)}50%{transform:translateY(-3px)}}
+  @media (prefers-reduced-motion: reduce){.sp,.bl,.mv{animation:none}}</style></defs>
+  <rect x="1" y="1" width="54" height="54" rx="14" fill="#0e1330" stroke="#ffffff" stroke-opacity=".12"/>
+  <circle class="s" cx="20" cy="20" r="6"/><circle class="s" cx="37" cy="22" r="5"/><path class="s" d="M9 42c0-8 5-12 11-12s11 4 11 12M33 31c7-1 12 3 12 10"/><circle class="f bl" cx="44" cy="12" r="2.5"/>
+</svg>
